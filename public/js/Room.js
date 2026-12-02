@@ -2076,11 +2076,18 @@ function roomIsReady() {
     }
     const nostrSignInBtn = getId('nostrSignInButton');
     if (nostrSignInBtn) {
-        show(nostrSignInBtn);
         if (rc?.peer_info?.peer_pubkey) {
             const badge = rc.getCommunityRoleBadgeInfo(rc.peer_info);
             nostrSignInBtn.title = `Signed in (${badge.label})`;
             nostrSignInBtn.style.color = '#10b981';
+            // Keep the mobile bottom bar uncluttered once identity is already verified
+            if (DetectRTC.isMobileDevice || window.innerWidth <= 600) {
+                hide(nostrSignInBtn);
+            } else {
+                show(nostrSignInBtn);
+            }
+        } else {
+            show(nostrSignInBtn);
         }
     }
     const muteAllToolbarBtn = getId('muteAllToolbarButton');
@@ -2228,10 +2235,20 @@ function roomIsReady() {
     handleEditor();
     loadSettingsFromLocalStorage();
     startSessionTimer();
-    document.body.addEventListener('mousemove', (e) => {
+    document.body.addEventListener('mousemove', () => {
         showButtons();
     });
-    checkButtonsBar();
+    document.body.addEventListener(
+        'touchstart',
+        () => {
+            showButtons();
+        },
+        { passive: true },
+    );
+    document.body.addEventListener('pointerdown', () => {
+        showButtons();
+    });
+    showButtons();
     if (room_password) {
         lockRoomButton.click();
     }
@@ -3431,11 +3448,13 @@ function handleSelects() {
         e.target.blur();
     };
     switchKeepButtonsVisible.onchange = (e) => {
-        isButtonsBarOver = e.currentTarget.checked;
-        localStorageSettings.keep_buttons_visible = isButtonsBarOver;
+        const checked = e.currentTarget.checked;
+        isButtonsBarOver = checked;
+        localStorageSettings.keep_buttons_visible = checked;
+        localStorageSettings.keep_buttons_visible_user = true;
         lS.setSettings(localStorageSettings);
         checkButtonsBar();
-        const status = isButtonsBarOver ? 'enabled' : 'disabled';
+        const status = checked ? 'enabled' : 'disabled';
         userLog('info', `Buttons always visible ${status}`, 'top-end');
         e.target.blur();
     };
@@ -3936,7 +3955,8 @@ function loadSettingsFromLocalStorage() {
     switchPitchBar.checked = isPitchBarEnabled;
     switchSounds.checked = isSoundEnabled;
     switchShare.checked = notify;
-    const keepVisible = localStorageSettings.keep_buttons_visible !== false;
+    const keepVisible =
+        localStorageSettings.keep_buttons_visible === true && localStorageSettings.keep_buttons_visible_user === true;
     isButtonsBarOver = keepVisible;
     document.getElementById('switchKeepButtonsVisible').checked = keepVisible;
     localStorageSettings.keep_buttons_visible = keepVisible;
@@ -4332,40 +4352,47 @@ function getUUID() {
     return uuid4;
 }
 
+let buttonsHideTimer = null;
+
+function scheduleButtonsAutoHide() {
+    if (buttonsHideTimer) {
+        clearTimeout(buttonsHideTimer);
+        buttonsHideTimer = null;
+    }
+    if (localStorageSettings.keep_buttons_visible) return;
+    const hideDelayMs = rc?.isMobileDevice ? 4500 : 6000;
+    buttonsHideTimer = setTimeout(() => {
+        buttonsHideTimer = null;
+        if (localStorageSettings.keep_buttons_visible || isButtonsBarOver) return;
+        control.style.display = 'none';
+        toggleExtraButton.innerHTML = icons.down;
+        bottomButtons.style.display = 'none';
+        isButtonsVisible = false;
+    }, hideDelayMs);
+}
+
 function showButtons() {
-    if (
-        isButtonsBarOver ||
-        isButtonsVisible ||
-        (rc.isMobileDevice && rc.isChatOpen) ||
-        (rc.isMobileDevice && rc.isMySettingsOpen)
-    )
-        return;
-    toggleExtraButton.innerHTML = icons.down;
-    bottomButtons.style.display = 'flex';
-    isButtonsVisible = true;
+    if ((rc.isMobileDevice && rc.isChatOpen) || (rc.isMobileDevice && rc.isMySettingsOpen)) return;
+    if (!isButtonsVisible) {
+        toggleExtraButton.innerHTML = control.style.display === 'flex' ? icons.up : icons.down;
+        bottomButtons.style.display = 'flex';
+        isButtonsVisible = true;
+    }
+    scheduleButtonsAutoHide();
 }
 
 function checkButtonsBar() {
     if (localStorageSettings.keep_buttons_visible) {
-        // Always show buttons if keep_buttons_visible is true
-        control.style.display = 'flex';
-        toggleExtraButton.innerHTML = icons.up;
+        if (buttonsHideTimer) {
+            clearTimeout(buttonsHideTimer);
+            buttonsHideTimer = null;
+        }
         bottomButtons.style.display = 'flex';
+        toggleExtraButton.innerHTML = control.style.display === 'flex' ? icons.up : icons.down;
         isButtonsVisible = true;
     } else {
-        // Only hide if not hovering and keep_buttons_visible is false
-        if (!isButtonsBarOver) {
-            control.style.display = 'none';
-            toggleExtraButton.innerHTML = icons.up;
-            bottomButtons.style.display = 'none';
-            isButtonsVisible = false;
-        }
+        scheduleButtonsAutoHide();
     }
-
-    // Maintain your existing timeout check
-    setTimeout(() => {
-        checkButtonsBar();
-    }, 10000);
 }
 
 function toggleExtraButtons() {
