@@ -9173,6 +9173,10 @@ class RoomClient {
 
     confirmPeerAction(action, data) {
         console.log('Confirm peer action', action);
+        const targetPeerInfo = !data.broadcast && data.peer_id ? this.peers?.get?.(data.peer_id)?.peer_info : null;
+        const targetLabel = targetPeerInfo
+            ? `${targetPeerInfo.peer_name || 'participant'} (${this.getCommunityRoleBadgeInfo(targetPeerInfo).label})`
+            : 'current participant';
         switch (action) {
             case 'ban':
                 let banConfirmed = false;
@@ -9180,12 +9184,15 @@ class RoomClient {
                     background: swalBackground,
                     position: 'center',
                     imageUrl: image.forbidden,
-                    title: 'Ban current participant',
+                    title: `Ban ${targetLabel}?`,
+                    text: 'This removes them from the call and blocks them from rejoining this room.',
                     input: 'text',
-                    inputPlaceholder: 'Ban reason',
+                    inputPlaceholder: 'Ban reason (optional)',
                     showDenyButton: true,
-                    confirmButtonText: `Yes`,
-                    denyButtonText: `No`,
+                    focusDeny: true,
+                    confirmButtonText: 'Ban',
+                    confirmButtonColor: '#dc2626',
+                    denyButtonText: 'Cancel',
                     showClass: { popup: 'animate__animated animate__fadeInDown' },
                     hideClass: { popup: 'animate__animated animate__fadeOutUp' },
                 })
@@ -9209,17 +9216,22 @@ class RoomClient {
                 break;
             case 'eject':
                 let ejectConfirmed = false;
-                let whoEject = data.broadcast ? 'All participants except yourself?' : 'current participant?';
+                let whoEject = data.broadcast ? 'all participants except yourself?' : `${targetLabel}?`;
                 Swal.fire({
                     background: swalBackground,
                     position: 'center',
                     imageUrl: data.broadcast ? image.users : image.user,
-                    title: 'Eject ' + whoEject,
+                    title: 'Kick ' + whoEject,
+                    text: data.broadcast
+                        ? 'Everyone else will be disconnected from the call.'
+                        : 'They will be disconnected from the call (they can still rejoin unless banned).',
                     input: 'text',
-                    inputPlaceholder: 'Eject reason',
+                    inputPlaceholder: 'Kick reason (optional)',
                     showDenyButton: true,
-                    confirmButtonText: `Yes`,
-                    denyButtonText: `No`,
+                    focusDeny: true,
+                    confirmButtonText: 'Kick',
+                    confirmButtonColor: '#dc2626',
+                    denyButtonText: 'Cancel',
                     showClass: { popup: 'animate__animated animate__fadeInDown' },
                     hideClass: { popup: 'animate__animated animate__fadeOutUp' },
                 })
