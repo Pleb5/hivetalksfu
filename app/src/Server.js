@@ -1970,7 +1970,7 @@ function startServer() {
 
             const peer = room.getPeer(socket.id);
 
-            peer.updatePeerInfo({ type: 'presenter', status: isPresenter });
+            peer.updatePeerInfo({ type: 'presenter', status: isPresenter }, true);
 
             log.info('[Join] - Is presenter', {
                 roomId: socket.room_id,
@@ -2493,7 +2493,7 @@ function startServer() {
                 ) {
                     room.addPeer(new Peer(socket.id, socket.pendingJoin));
                     const peer = room.getPeer(socket.id);
-                    peer.updatePeerInfo({ type: 'presenter', status: false });
+                    peer.updatePeerInfo({ type: 'presenter', status: false }, true);
                     socket.pendingJoin = null;
                     roomData.room = room.toJson();
                     roomData.password = 'OK';
@@ -2574,8 +2574,11 @@ function startServer() {
             });
         });
 
-        socket.on('roomLobby', (dataObject) => {
+        socket.on('roomLobby', async (dataObject) => {
             if (!roomExists(socket)) return;
+
+            const isPresenter = await isPeerPresenter(socket.room_id, socket.id);
+            if (!isPresenter) return;
 
             const data = checkXSS(dataObject);
 
@@ -2591,11 +2594,13 @@ function startServer() {
                 broadcast: data.broadcast,
             });
 
-            if (data.peers_id && data.broadcast) {
-                for (let peer_id in data.peers_id) {
-                    room.sendTo(data.peers_id[peer_id], 'roomLobby', data);
+            if (Array.isArray(data.peers_id) && data.broadcast) {
+                for (const targetPeerId of data.peers_id) {
+                    if (typeof targetPeerId === 'string' && room.getPeer(targetPeerId)) {
+                        room.sendTo(targetPeerId, 'roomLobby', data);
+                    }
                 }
-            } else {
+            } else if (typeof data.peer_id === 'string' && room.getPeer(data.peer_id)) {
                 room.sendTo(data.peer_id, 'roomLobby', data);
             }
         });
@@ -2641,10 +2646,16 @@ function startServer() {
             if (!peer) return;
 
             const data = checkXSS(dataObject);
+            if (!data || typeof data.type !== 'string' || data.type === 'presenter' || data.type === 'lobby') {
+                return;
+            }
 
-            peer.updatePeerInfo(data);
+            const updated = peer.updatePeerInfo(data, false);
+            if (!updated) return;
 
             if (data.broadcast) {
+                data.peer_id = socket.id;
+                data.peer_presenter = peer.peer_presenter;
                 log.debug('updatePeerInfo broadcast data');
                 room.broadCast(socket.id, 'updatePeerInfo', data);
             }
@@ -3313,8 +3324,10 @@ function startServer() {
             const { peer_name } = peer || socket.id;
 
             const roomPolls = room.getPolls();
+            const pollIdx = Number(data.pollIndex);
 
-            const poll = roomPolls[data.pollIndex];
+            if (!Number.isInteger(pollIdx) || pollIdx < 0 || pollIdx >= roomPolls.length) return;
+            const poll = roomPolls[pollIdx];
             if (poll) {
                 poll.voters.set(peer_name, data.option);
                 room.sendToAll('updatePolls', room.convertPolls(roomPolls));
@@ -3345,10 +3358,11 @@ function startServer() {
             const room = getRoom(socket);
 
             const roomPolls = room.getPolls();
+            const pollIdx = Number(index);
 
-            if (roomPolls[index]) {
-                roomPolls[index].question = question;
-                roomPolls[index].options = options;
+            if (Number.isInteger(pollIdx) && pollIdx >= 0 && pollIdx < roomPolls.length && roomPolls[pollIdx]) {
+                roomPolls[pollIdx].question = question;
+                roomPolls[pollIdx].options = options;
                 room.sendToAll('updatePolls', roomPolls);
                 log.debug('[Poll] editPoll', roomPolls);
             }

@@ -457,11 +457,24 @@
                         <div class="volume-bar"></div>
                     </div>
                     <br />
+                    <div class="title">
+                        <i class="fas fa-sliders"></i>
+                        <p>Audio quality profile:</p>
+                    </div>
+                    <select id="audioProfileSelect" class="form-select text-light bg-dark">
+                        <option value="voice" selected>Voice (Default — Speakers / Laptop Mic)</option>
+                        <option value="studio">Studio Mic (Headphones — High Fidelity)</option>
+                        <option value="custom">Custom (Advanced options)</option>
+                    </select>
+                    <small id="audioProfileHint" style="display: block; margin-top: 6px; opacity: 0.78; font-size: 0.82rem;">
+                        Use Studio Mic when wearing headphones with a quality microphone for uncompressed 128 kbps audio.
+                    </small>
+                    <br />
                     <div class="dropdown">
                         <button class="dropdown-toggle btn-custom" type="button" id="micOptionsButton"
                             data-bs-toggle="dropdown" aria-expanded="false">
                             <i class="fas fa-screwdriver-wrench"></i>
-                            <p>Advance options</p>
+                            <p>Advanced options</p>
                         </button>
                         <div class="dropdown-menu text-start" aria-labelledby="micOptionsButton">
                             <!-- onclick="event.stopPropagation()" -->
@@ -476,7 +489,7 @@
                                     <td>
                                         <div class="form-check form-switch form-switch-md">
                                             <input id="switchAutoGainControl" class="form-check-input"
-                                                type="checkbox" />
+                                                type="checkbox" checked />
                                         </div>
                                     </td>
                                 </tr>
@@ -599,6 +612,10 @@
                         <button id="speakerTestBtn" class="btn-custom">
                             <i class="fa-solid fa-circle-play"></i>
                             <p>Test speaker</p>
+                        </button>
+                        <button id="copyDiagnosticsBtn" class="btn-custom" style="margin-top: 8px;">
+                            <i class="fa-solid fa-stethoscope"></i>
+                            <p>Copy call diagnostics</p>
                         </button>
                         <br />
                     </div>

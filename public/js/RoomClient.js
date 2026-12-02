@@ -462,6 +462,14 @@ class RoomClient {
         this.producerLabel = new Map();
         this.eventListeners = new Map();
 
+        this._isExiting = false;
+        this._iceRestartInFlight = new Set();
+        this._transportRecoveryInFlight = new Set();
+        this._diagnostics = [];
+        this._autoplayUnlockAttached = false;
+        this._blockedAudioElements = new Set();
+        this._isRecoveringProducerTransport = false;
+
         this.openState = false;
 
         this.debug = false;
@@ -483,11 +491,11 @@ class RoomClient {
 
         this.socket.request = function request(type, data = {}) {
             return new Promise((resolve, reject) => {
-                socket.emit(type, data, (data) => {
-                    if (data.error) {
-                        reject(data.error);
+                socket.emit(type, data, (res) => {
+                    if (res && res.error) {
+                        reject(res.error);
                     } else {
-                        resolve(data);
+                        resolve(res);
                     }
                 });
             });
@@ -876,7 +884,45 @@ class RoomClient {
     // TRANSPORTS
     // ####################################################
 
+    recordDiagnostic(category, detail = '') {
+        if (!Array.isArray(this._diagnostics)) this._diagnostics = [];
+        this._diagnostics.push({
+            at: new Date().toISOString(),
+            category,
+            detail: typeof detail === 'string' ? detail : JSON.stringify(detail),
+        });
+        if (this._diagnostics.length > 100) {
+            this._diagnostics.splice(0, this._diagnostics.length - 100);
+        }
+    }
+
+    getDiagnosticsReport() {
+        return JSON.stringify(
+            {
+                room_id: this.room_id,
+                peer_id: this.peer_id,
+                connected: this._isConnected,
+                producerTransport: this.producerTransport
+                    ? { id: this.producerTransport.id, state: this.producerTransport.connectionState }
+                    : null,
+                consumerTransport: this.consumerTransport
+                    ? { id: this.consumerTransport.id, state: this.consumerTransport.connectionState }
+                    : null,
+                producers: Array.from(this.producerLabel.keys()),
+                consumersCount: this.consumers ? this.consumers.size : 0,
+                events: this._diagnostics || [],
+            },
+            null,
+            2,
+        );
+    }
+
     async initTransports(device) {
+        await this.initProducerTransport(device);
+        await this.initConsumerTransport(device);
+    }
+
+    async initProducerTransport(device) {
         // ####################################################
         // PRODUCER TRANSPORT
         // ####################################################
@@ -886,37 +932,40 @@ class RoomClient {
             rtpCapabilities: device.rtpCapabilities,
         });
 
-        if (producerTransportData.error) {
+        if (producerTransportData?.error) {
             console.error(producerTransportData.error);
-            return;
+            this.recordDiagnostic('transport', `create producer error: ${producerTransportData.error}`);
+            return null;
         }
 
         producerTransportData['proprietaryConstraints'] = { optional: [{ googDscp: true }] };
 
-        this.producerTransport = device.createSendTransport(producerTransportData);
+        const transport = device.createSendTransport(producerTransportData);
+        this.producerTransport = transport;
 
         console.info('07.4 producerTransportData ---->', {
-            producerTransportId: this.producerTransport.id,
+            producerTransportId: transport.id,
             producerTransportData: producerTransportData,
         });
 
-        this.producerTransport.on('connect', async ({ dtlsParameters }, callback, errback) => {
+        transport.on('connect', async ({ dtlsParameters }, callback, errback) => {
             try {
                 await this.socket.request('connectTransport', {
-                    transport_id: this.producerTransport.id,
+                    transport_id: transport.id,
                     dtlsParameters,
                 });
                 callback();
             } catch (err) {
+                this.recordDiagnostic('transport', `producer connect error: ${err}`);
                 errback(err);
             }
         });
 
-        this.producerTransport.on('produce', async ({ kind, appData, rtpParameters }, callback, errback) => {
+        transport.on('produce', async ({ kind, appData, rtpParameters }, callback, errback) => {
             console.log('Going to produce', { kind, appData, rtpParameters });
             try {
                 const { producer_id } = await this.socket.request('produce', {
-                    producerTransportId: this.producerTransport.id,
+                    producerTransportId: transport.id,
                     kind,
                     appData,
                     rtpParameters,
@@ -925,64 +974,52 @@ class RoomClient {
                     id: producer_id,
                 });
             } catch (err) {
+                this.recordDiagnostic('transport', `produce error: ${err}`);
                 errback(err);
             }
         });
 
-        this.producerTransport.on('connectionstatechange', (state) => {
+        transport.on('connectionstatechange', (state) => {
+            if (this.producerTransport !== transport) return;
+            this.recordDiagnostic('producerTransport', state);
             switch (state) {
                 case 'connecting':
                     console.log('Producer Transport connecting...');
                     break;
                 case 'connected':
-                    console.log('Producer Transport connected', { id: this.producerTransport.id });
+                    console.log('Producer Transport connected', { id: transport.id });
                     break;
                 case 'disconnected':
-                    console.log('Producer Transport disconnected', { id: this.producerTransport.id });
-
-                    this.restartIce();
-
-                    popupHtmlMessage(
-                        null,
-                        image.network,
-                        'Producer Transport disconnected',
-                        'Network connection may have dropped or changed (Restarted ICE)',
-                        'center',
-                        false,
-                        false,
-                    );
+                    console.log('Producer Transport disconnected', { id: transport.id });
+                    if (this._isExiting) break;
+                    this.userLog('warning', 'Connection blip — reconnecting microphone/camera…', 'top-end', 4000);
+                    void this.restartTransportIce('producer', transport);
                     break;
                 case 'failed':
-                    console.warn('Producer Transport failed', { id: this.producerTransport.id });
-
-                    this.producerTransport.close();
-
-                    popupHtmlMessage(
-                        null,
-                        image.network,
-                        'Producer Transport failed',
-                        'Check Your Network Connectivity',
-                        'center',
-                        false,
-                        true,
-                    );
+                    console.warn('Producer Transport failed', { id: transport.id });
+                    if (this._isExiting) break;
+                    void this.recoverTransport('producer', transport.id);
                     break;
                 default:
                     console.log('Producer transport connection state changes', {
                         state: state,
-                        id: this.producerTransport.id,
+                        id: transport.id,
                     });
                     break;
             }
         });
 
-        this.producerTransport.on('icegatheringstatechange', (state) => {
+        transport.on('icegatheringstatechange', (state) => {
             console.log('Producer icegatheringstatechange', {
                 state: state,
-                id: this.producerTransport.id,
+                id: transport.id,
             });
         });
 
+        return transport;
+    }
+
+    async initConsumerTransport(device) {
         // ####################################################
         // CONSUMER TRANSPORT
         // ####################################################
@@ -991,121 +1028,248 @@ class RoomClient {
             forceTcp: false,
         });
 
-        if (consumerTransportData.error) {
+        if (consumerTransportData?.error) {
             console.error(consumerTransportData.error);
-            return;
+            this.recordDiagnostic('transport', `create consumer error: ${consumerTransportData.error}`);
+            return null;
         }
 
-        this.consumerTransport = device.createRecvTransport(consumerTransportData);
+        const transport = device.createRecvTransport(consumerTransportData);
+        this.consumerTransport = transport;
 
         console.info('07.5 consumerTransportData ---->', {
-            consumerTransportId: this.consumerTransport.id,
+            consumerTransportId: transport.id,
             consumerTransportData: consumerTransportData,
         });
 
-        this.consumerTransport.on('connect', async ({ dtlsParameters }, callback, errback) => {
+        transport.on('connect', async ({ dtlsParameters }, callback, errback) => {
             try {
                 await this.socket.request('connectTransport', {
-                    transport_id: this.consumerTransport.id,
+                    transport_id: transport.id,
                     dtlsParameters,
                 });
                 callback();
             } catch (err) {
+                this.recordDiagnostic('transport', `consumer connect error: ${err}`);
                 errback(err);
             }
         });
 
-        this.consumerTransport.on('connectionstatechange', (state) => {
+        transport.on('connectionstatechange', (state) => {
+            if (this.consumerTransport !== transport) return;
+            this.recordDiagnostic('consumerTransport', state);
             switch (state) {
                 case 'connecting':
                     console.log('Consumer Transport connecting...');
                     break;
                 case 'connected':
-                    console.log('Consumer Transport connected', { id: this.consumerTransport.id });
+                    console.log('Consumer Transport connected', { id: transport.id });
                     break;
                 case 'disconnected':
-                    console.log('Consumer Transport disconnected', { id: this.consumerTransport.id });
-
-                    this.restartIce();
-
-                    popupHtmlMessage(
-                        null,
-                        image.network,
-                        'Consumer Transport disconnected',
-                        'Network connection may have dropped or changed (Restarted ICE)',
-                        'center',
-                        false,
-                        false,
-                    );
+                    console.log('Consumer Transport disconnected', { id: transport.id });
+                    if (this._isExiting) break;
+                    this.userLog('warning', 'Connection blip — reconnecting call audio/video…', 'top-end', 4000);
+                    void this.restartTransportIce('consumer', transport);
                     break;
                 case 'failed':
-                    console.warn('Consumer Transport failed', { id: this.consumerTransport.id });
-
-                    this.consumerTransport.close();
-
-                    popupHtmlMessage(
-                        null,
-                        image.network,
-                        'Consumer Transport failed',
-                        'Check Your Network Connectivity',
-                        'center',
-                        false,
-                        true,
-                    );
+                    console.warn('Consumer Transport failed', { id: transport.id });
+                    if (this._isExiting) break;
+                    void this.recoverTransport('consumer', transport.id);
                     break;
                 default:
                     console.log('Consumer transport connection state changes', {
                         state: state,
-                        id: this.consumerTransport.id,
+                        id: transport.id,
                     });
                     break;
             }
         });
 
-        this.consumerTransport.on('icegatheringstatechange', (state) => {
+        transport.on('icegatheringstatechange', (state) => {
             console.log('Consumer icegatheringstatechange', {
                 state: state,
-                id: this.consumerTransport.id,
+                id: transport.id,
             });
         });
 
-        // ####################################################
-        // TODO: DATA TRANSPORT
-        // ####################################################
-
-        //
+        return transport;
     }
 
     // ####################################################
-    // RESTART ICE
+    // RESTART ICE & MID-CALL TRANSPORT AUTO-RECOVERY (#276)
     // ####################################################
 
-    async restartIce() {
-        console.log('Restart ICE...');
+    async restartTransportIce(role, targetTransport = null) {
+        if (this._isExiting) return false;
+        if (!this._iceRestartInFlight) this._iceRestartInFlight = new Set();
+        if (this._iceRestartInFlight.has(role)) return false;
+
+        const transport =
+            targetTransport || (role === 'producer' ? this.producerTransport : this.consumerTransport);
+        if (!transport || transport.closed) return false;
+
+        this._iceRestartInFlight.add(role);
         try {
-            if (this.producerTransport) {
-                const iceParameters = await this.socket.request('restartIce', {
-                    transport_id: this.producerTransport.id,
-                });
-
-                console.log('Restarting producer transport ICE', iceParameters);
-
-                await this.producerTransport.restartIce({ iceParameters });
+            const backoffs = [0, 1200];
+            for (let attempt = 0; attempt < backoffs.length; attempt++) {
+                if (backoffs[attempt] > 0) {
+                    await new Promise((r) => setTimeout(r, backoffs[attempt]));
+                }
+                if (this._isExiting) return false;
+                const current = role === 'producer' ? this.producerTransport : this.consumerTransport;
+                if (current !== transport || transport.closed) return false;
+                if (transport.connectionState === 'connected') return true;
+                try {
+                    const iceParameters = await this.socket.request('restartIce', {
+                        transport_id: transport.id,
+                    });
+                    await transport.restartIce({ iceParameters });
+                    this.recordDiagnostic('restartIce', `${role} ok (attempt ${attempt + 1})`);
+                    return true;
+                } catch (err) {
+                    this.recordDiagnostic('restartIce', `${role} failed (attempt ${attempt + 1}): ${err}`);
+                    const msg = String(err || '');
+                    if (msg.includes('not found')) {
+                        // Transport already gone server-side -> recreate immediately
+                        void this.recoverTransport(role, transport.id);
+                        return false;
+                    }
+                }
             }
-
-            if (this.consumerTransport) {
-                const iceParameters = await this.socket.request('restartIce', {
-                    transport_id: this.consumerTransport.id,
-                });
-
-                console.log('Restarting consumer transport ICE', iceParameters);
-
-                await this.consumerTransport.restartIce({ iceParameters });
-            }
-            console.log('Restart ICE done');
-        } catch (error) {
-            console.error('Restart ICE error', error);
+            void this.recoverTransport(role, transport.id);
+            return false;
+        } finally {
+            this._iceRestartInFlight.delete(role);
         }
+    }
+
+    async recoverTransport(role, failedTransportId = null) {
+        if (this._isExiting || !this._isConnected || !this.device) return false;
+        if (!this._transportRecoveryInFlight) this._transportRecoveryInFlight = new Set();
+        if (this._transportRecoveryInFlight.has(role)) return false;
+
+        const existing = role === 'producer' ? this.producerTransport : this.consumerTransport;
+        if (failedTransportId && existing && existing.id !== failedTransportId) return false;
+
+        this._transportRecoveryInFlight.add(role);
+        this.recordDiagnostic('recoverTransport', `starting ${role} recovery`);
+        try {
+            if (role === 'producer') {
+                const activeSpecs = [];
+                for (const [type, prodId] of Array.from(this.producerLabel.entries())) {
+                    const producer = this.producers.get(prodId);
+                    if (producer && producer.track && producer.track.readyState === 'live') {
+                        activeSpecs.push({
+                            type,
+                            track: producer.track,
+                            paused: Boolean(producer.paused),
+                        });
+                    }
+                }
+
+                this._isRecoveringProducerTransport = true;
+                try {
+                    if (existing && !existing.closed) {
+                        try {
+                            existing.close();
+                        } catch {}
+                    }
+                    this.producers.clear();
+                    this.producerLabel.clear();
+                } finally {
+                    this._isRecoveringProducerTransport = false;
+                }
+
+                const newTransport = await this.initProducerTransport(this.device);
+                if (!newTransport) throw new Error('Failed to create replacement producer transport');
+
+                for (const spec of activeSpecs) {
+                    if (spec.track.readyState !== 'live') continue;
+                    const isAudio = spec.type === mediaType.audio || spec.type === mediaType.audioTab;
+                    const params = {
+                        track: spec.track,
+                        stopTracks: false,
+                        appData: {
+                            mediaType: spec.type === mediaType.audioTab ? mediaType.audio : spec.type,
+                        },
+                    };
+                    if (spec.type === mediaType.audio) {
+                        params.codecOptions = this.getAudioCodecOptions(spec.track.getSettings?.() || {});
+                    } else if (spec.type === mediaType.audioTab) {
+                        params.codecOptions = {
+                            opusStereo: true,
+                            opusDtx: false,
+                            opusFec: true,
+                            opusMaxPlaybackRate: 48000,
+                            opusMaxAverageBitrate: 128000,
+                        };
+                    } else if (spec.type === mediaType.video) {
+                        const { encodings, codec } = this.getWebCamEncoding();
+                        params.encodings = encodings;
+                        params.codecs = codec;
+                        params.codecOptions = { videoGoogleStartBitrate: 1000 };
+                    } else if (spec.type === mediaType.screen) {
+                        const { encodings, codec } = this.getScreenEncoding();
+                        params.encodings = encodings;
+                        params.codecs = codec;
+                        params.codecOptions = { videoGoogleStartBitrate: 1000 };
+                    }
+                    const newProducer = await newTransport.produce(params);
+                    if (spec.paused) {
+                        newProducer.pause();
+                        this.socket.emit('pauseProducer', { producer_id: newProducer.id });
+                    }
+                    this.producers.set(newProducer.id, newProducer);
+                    this.producerLabel.set(spec.type, newProducer.id);
+                    if (spec.type === mediaType.audio) this.audioProducerId = newProducer.id;
+                    if (spec.type === mediaType.video) this.videoProducerId = newProducer.id;
+                    if (spec.type === mediaType.screen) this.screenProducerId = newProducer.id;
+                    if (!isAudio) {
+                        newProducer.on('trackended', () => this.closeProducer(spec.type));
+                    }
+                }
+                this.recordDiagnostic('recoverTransport', `producer recovered (${activeSpecs.length} tracks)`);
+                this.userLog('success', 'Microphone/camera connection restored', 'top-end', 3000);
+                return true;
+            } else {
+                const consumerIds = Array.from(this.consumers.keys());
+                for (const cid of consumerIds) {
+                    const c = this.consumers.get(cid);
+                    this.removeConsumer(cid, c?.kind || 'video');
+                }
+                if (existing && !existing.closed) {
+                    try {
+                        existing.close();
+                    } catch {}
+                }
+                const newTransport = await this.initConsumerTransport(this.device);
+                if (!newTransport) throw new Error('Failed to create replacement consumer transport');
+
+                this.socket.emit('getProducers');
+                this.recordDiagnostic('recoverTransport', 'consumer recovered and requested producers');
+                this.userLog('success', 'Call audio/video connection restored', 'top-end', 3000);
+                return true;
+            }
+        } catch (error) {
+            console.error(`Recover ${role} transport failed:`, error);
+            this.recordDiagnostic('recoverTransport', `${role} failed: ${error}`);
+            this.userLog(
+                'error',
+                `Media connection interrupted (${role}). Check your network or reload the call.`,
+                'top-end',
+                7000,
+            );
+            return false;
+        } finally {
+            this._transportRecoveryInFlight.delete(role);
+        }
+    }
+
+    async restartIce() {
+        await Promise.all([
+            this.restartTransportIce('producer'),
+            this.restartTransportIce('consumer'),
+        ]);
     }
 
     // ####################################################
@@ -1114,6 +1278,7 @@ class RoomClient {
 
     initSockets() {
         this.socket.on('consumerClosed', this.handleConsumerClosed);
+        this.socket.on('transportClosed', this.handleTransportClosed);
         this.socket.on('setVideoOff', this.handleSetVideoOff);
         this.socket.on('removeMe', this.handleRemoveMe);
         this.socket.on('refreshParticipantsCount', this.handleRefreshParticipantsCount);
@@ -1155,6 +1320,16 @@ class RoomClient {
     handleConsumerClosed = ({ consumer_id, consumer_kind }) => {
         console.log('SocketOn Closing consumer', { consumer_id, consumer_kind });
         this.removeConsumer(consumer_id, consumer_kind);
+    };
+
+    handleTransportClosed = ({ transport_id }) => {
+        if (!transport_id || this._isExiting) return;
+        this.recordDiagnostic('socket', `transportClosed ${transport_id}`);
+        if (this.producerTransport && this.producerTransport.id === transport_id) {
+            void this.recoverTransport('producer', transport_id);
+        } else if (this.consumerTransport && this.consumerTransport.id === transport_id) {
+            void this.recoverTransport('consumer', transport_id);
+        }
     };
 
     handleSetVideoOff = (data) => {
@@ -1571,19 +1746,15 @@ class RoomClient {
 
             const params = {
                 track,
+                stopTracks: false,
                 appData: {
                     mediaType: type,
                 },
             };
 
             if (audio) {
-                console.log('AUDIO ENABLE OPUS');
-                params.codecOptions = {
-                    opusStereo: true,
-                    opusDtx: true,
-                    opusFec: true,
-                    opusNack: true,
-                };
+                params.codecOptions = this.getAudioCodecOptions(mediaConstraints.audio);
+                console.log('AUDIO ENABLE OPUS', params.codecOptions);
             }
 
             if (!audio && !screen) {
@@ -1664,25 +1835,30 @@ class RoomClient {
 
             producer.on('transportclose', () => {
                 console.log('Producer transport close', { id: producer.id, type });
+                if (this._isRecoveringProducerTransport) return;
                 if (!audio) {
                     const d = this.getId(producer.id + '__video');
                     const vb = this.getId(producer.id + '__vb');
 
-                    elem.srcObject.getTracks().forEach(function (track) {
-                        track.stop();
-                    });
-                    elem.parentNode.removeChild(elem);
+                    if (elem?.srcObject) {
+                        elem.srcObject.getTracks().forEach(function (track) {
+                            track.stop();
+                        });
+                    }
+                    if (elem?.parentNode) elem.parentNode.removeChild(elem);
 
-                    d.parentNode.removeChild(d);
-                    vb.parentNode.removeChild(vb);
+                    if (d?.parentNode) d.parentNode.removeChild(d);
+                    if (vb?.parentNode) vb.parentNode.removeChild(vb);
 
                     handleAspectRatio();
                     console.log('[transportClose] Video-element-count', this.videoMediaContainer.childElementCount);
                 } else {
-                    au.srcObject.getTracks().forEach(function (track) {
-                        track.stop();
-                    });
-                    au.parentNode.removeChild(au);
+                    if (au?.srcObject) {
+                        au.srcObject.getTracks().forEach(function (track) {
+                            track.stop();
+                        });
+                    }
+                    if (au?.parentNode) au.parentNode.removeChild(au);
                     console.log('[transportClose] audio-element-count', this.localAudioEl.childElementCount);
                 }
                 this.closeProducer(type);
@@ -1760,32 +1936,99 @@ class RoomClient {
     // AUDIO/VIDEO/SCREEN CONSTRAINTS
     // ####################################################
 
+    getAudioProfile() {
+        if (typeof audioProfileSelect !== 'undefined' && audioProfileSelect?.value) {
+            const val = audioProfileSelect.value;
+            if (val === 'studio' || val === 'custom' || val === 'voice') return val;
+        }
+        return 'custom';
+    }
+
+    getAudioCodecOptions(audioConstraints = {}) {
+        const profile = this.getAudioProfile();
+        const channelCount = Number(audioConstraints?.channelCount) || 1;
+        const stereo = channelCount === 2;
+        const isStudio = profile === 'studio';
+        const opusMaxAverageBitrate = isStudio ? (stereo ? 192000 : 128000) : stereo ? 96000 : 64000;
+        return {
+            opusStereo: stereo,
+            opusDtx: false,
+            opusFec: true,
+            opusMaxPlaybackRate: 48000,
+            opusMaxAverageBitrate,
+        };
+    }
+
     getAudioConstraints(deviceId) {
-        let constraints = {
-            audio: {
-                echoCancellation: true,
-                noiseSuppression: true,
-                deviceId: deviceId,
-            },
+        const profile = this.getAudioProfile();
+        const hasToggleControls =
+            typeof switchAutoGainControl !== 'undefined' &&
+            typeof switchEchoCancellation !== 'undefined' &&
+            typeof switchNoiseSuppression !== 'undefined';
+
+        const parsedSampleRate =
+            typeof sampleRateSelect !== 'undefined' && sampleRateSelect?.value
+                ? parseInt(sampleRateSelect.value, 10)
+                : 48000;
+        const parsedSampleSize =
+            typeof sampleSizeSelect !== 'undefined' && sampleSizeSelect?.value
+                ? parseInt(sampleSizeSelect.value, 10)
+                : 16;
+        const parsedChannelCount =
+            typeof channelCountSelect !== 'undefined' && channelCountSelect?.value
+                ? parseInt(channelCountSelect.value, 10)
+                : 1;
+
+        let audio = {
+            autoGainControl: true,
+            echoCancellation: true,
+            noiseSuppression: true,
+            sampleRate: 48000,
+            channelCount: 1,
+        };
+
+        if (profile === 'studio') {
+            audio = {
+                autoGainControl: false,
+                echoCancellation: false,
+                noiseSuppression: false,
+                sampleRate: Number.isFinite(parsedSampleRate) ? parsedSampleRate : 48000,
+                channelCount: parsedChannelCount === 2 ? 2 : 1,
+            };
+        } else if (profile === 'custom' && hasToggleControls) {
+            audio = {
+                autoGainControl: Boolean(switchAutoGainControl.checked),
+                echoCancellation: Boolean(switchEchoCancellation.checked),
+                noiseSuppression: Boolean(switchNoiseSuppression.checked),
+                sampleRate: Number.isFinite(parsedSampleRate) ? parsedSampleRate : 48000,
+                sampleSize: Number.isFinite(parsedSampleSize) ? parsedSampleSize : 16,
+                channelCount: parsedChannelCount === 2 ? 2 : 1,
+            };
+            if (typeof micLatencyRange !== 'undefined' && micLatencyRange?.value) {
+                const latencyMs = parseFloat(micLatencyRange.value);
+                if (Number.isFinite(latencyMs) && latencyMs > 0) {
+                    audio.latency = Math.min(1, Math.max(0.005, latencyMs / 1000));
+                }
+            }
+        }
+
+        if (deviceId) {
+            const isMobileSafari =
+                typeof DetectRTC !== 'undefined' &&
+                DetectRTC?.isMobileDevice &&
+                DetectRTC?.browser?.isSafari;
+            if (!isMobileSafari) {
+                audio.deviceId =
+                    typeof DetectRTC !== 'undefined' && DetectRTC?.isMobileDevice
+                        ? { ideal: deviceId }
+                        : deviceId;
+            }
+        }
+
+        return {
+            audio,
             video: false,
         };
-        if (isRulesActive && isPresenter) {
-            constraints = {
-                audio: {
-                    autoGainControl: switchAutoGainControl.checked,
-                    echoCancellation: switchEchoCancellation.checked,
-                    noiseSuppression: switchNoiseSuppression.checked,
-                    sampleRate: parseInt(sampleRateSelect.value),
-                    sampleSize: parseInt(sampleSizeSelect.value),
-                    channelCount: parseInt(channelCountSelect.value),
-                    latency: parseInt(micLatencyRange.value),
-                    volume: parseInt(micVolumeRange.value / 100),
-                    deviceId: deviceId,
-                },
-                video: false,
-            };
-        }
-        return constraints;
     }
 
     getCameraConstraints() {
@@ -2468,6 +2711,13 @@ class RoomClient {
             const track = stream.getAudioTracks()[0];
             const params = {
                 track,
+                codecOptions: {
+                    opusStereo: true,
+                    opusDtx: false,
+                    opusFec: true,
+                    opusMaxPlaybackRate: 48000,
+                    opusMaxAverageBitrate: 128000,
+                },
                 appData: {
                     mediaType: mediaType.audio,
                 },
@@ -2865,6 +3115,7 @@ class RoomClient {
                 document.body.appendChild(vb);
                 this.videoMediaContainer.appendChild(d);
                 await this.attachMediaStream(elem, stream, type, 'Consumer');
+                this.ensureAudioPlayback(elem);
                 this.isVideoPictureInPictureSupported && this.handlePIP(elem.id, pip.id);
                 this.isVideoFullScreenSupported && this.handleFS(elem.id, fs.id);
                 this.handleVB(d.id, vb.id);
@@ -2942,6 +3193,7 @@ class RoomClient {
                 this.remoteAudioEl.appendChild(elem);
 
                 await this.attachMediaStream(elem, stream, type, 'Consumer');
+                this.ensureAudioPlayback(elem);
 
                 // Store primary audio consumer without overwriting an active mic consumer with tab audio
                 const audioConsumerId = remotePeerId + '___pVolume';
@@ -3518,6 +3770,7 @@ class RoomClient {
     // ####################################################
 
     exit(offline = false) {
+        this._isExiting = true;
         if (VideoAI.active) this.stopSession();
         if (this.rtmpFilestreamer) this.stopRTMP();
         if (this.rtmpUrlstreamer) this.stopRTMPfromURL();
@@ -3529,6 +3782,7 @@ class RoomClient {
             this.socket.off('disconnect');
             this.socket.off('newProducers');
             this.socket.off('consumerClosed');
+            this.socket.off('transportClosed');
         };
 
         if (!offline) {
@@ -7776,10 +8030,55 @@ class RoomClient {
         }
     }
 
+    ensureAudioPlayback(elem) {
+        if (!elem || typeof elem.play !== 'function') return;
+        const playResult = elem.play();
+        if (!playResult || typeof playResult.catch !== 'function') return;
+        playResult.catch((err) => {
+            if (err?.name !== 'NotAllowedError') return;
+            if (!this._blockedAudioElements) this._blockedAudioElements = new Set();
+            this._blockedAudioElements.add(elem);
+            this.recordDiagnostic('audio', 'autoplay blocked by browser policy');
+            if (!this._autoplayUnlockAttached && typeof document !== 'undefined') {
+                this._autoplayUnlockAttached = true;
+                this.userLog('warning', 'Tap or click anywhere to enable participant audio', 'top-end', 8000);
+                const resumeBlocked = () => {
+                    this._autoplayUnlockAttached = false;
+                    for (const audioEl of Array.from(this._blockedAudioElements)) {
+                        try {
+                            const p = audioEl.play();
+                            if (p && typeof p.catch === 'function') p.catch(() => {});
+                        } catch {}
+                    }
+                    this._blockedAudioElements.clear();
+                    document.removeEventListener('pointerdown', resumeBlocked, true);
+                    document.removeEventListener('keydown', resumeBlocked, true);
+                };
+                document.addEventListener('pointerdown', resumeBlocked, true);
+                document.addEventListener('keydown', resumeBlocked, true);
+            }
+        });
+    }
+
+    extractPeerIdFromUid(uid, suffix) {
+        if (typeof uid !== 'string') return '';
+        const tail = `___${suffix}`;
+        if (uid.endsWith(tail)) {
+            const withoutTail = uid.slice(0, -tail.length);
+            const sepIdx = withoutTail.indexOf('___');
+            if (sepIdx !== -1) {
+                return withoutTail.slice(sepIdx + 3);
+            }
+        }
+        const words = uid.split('___');
+        return words[1] || '';
+    }
+
     lobbyAction(id, lobby_status) {
-        const words = id.split('___');
-        const peer_name = words[0];
-        const peer_id = words[1];
+        const suffix = lobby_status === 'accept' ? 'lobbyAccept' : 'lobbyReject';
+        const peer_id = this.extractPeerIdFromUid(id, suffix);
+        const tail = `___${peer_id}___${suffix}`;
+        const peer_name = id.endsWith(tail) ? id.slice(0, -tail.length) : id.split('___')[0];
         const data = {
             room_id: this.room_id,
             peer_id: peer_id,
@@ -7789,8 +8088,8 @@ class RoomClient {
         };
         this.socket.emit('roomLobby', data);
         const trElem = this.getId(peer_id);
-        trElem.parentNode.removeChild(trElem);
-        lobbyParticipantsCount--;
+        if (trElem && trElem.parentNode) trElem.parentNode.removeChild(trElem);
+        lobbyParticipantsCount = Math.max(0, lobbyParticipantsCount - 1);
         lobbyHeaderTitle.innerText = 'Lobby users (' + lobbyParticipantsCount + ')';
         if (lobbyParticipantsCount == 0) this.lobbyToggle();
     }
@@ -8262,8 +8561,8 @@ class RoomClient {
     // ###################################################
 
     handleGL(uid) {
-        const words = uid.split('___');
-        let peer_id = words[1] + '___pGeoLocation';
+        const peerId = this.extractPeerIdFromUid(uid, 'geoLocation');
+        let peer_id = peerId + '___pGeoLocation';
         let btnGl = this.getId(uid);
         if (btnGl) {
             btnGl.addEventListener('click', () => {
@@ -8279,8 +8578,8 @@ class RoomClient {
     // ###################################################
 
     handleBAN(uid) {
-        const words = uid.split('___');
-        let peer_id = words[1] + '___pBan';
+        const peerId = this.extractPeerIdFromUid(uid, 'ban');
+        let peer_id = peerId + '___pBan';
         let btnBan = this.getId(uid);
         if (btnBan) {
             btnBan.addEventListener('click', () => {
@@ -8296,8 +8595,8 @@ class RoomClient {
     // ###################################################
 
     handleKO(uid) {
-        const words = uid.split('___');
-        let peer_id = words[1] + '___pEject';
+        const peerId = this.extractPeerIdFromUid(uid, 'kickOut');
+        let peer_id = peerId + '___pEject';
         let btnKo = this.getId(uid);
         if (btnKo) {
             btnKo.addEventListener('click', () => {
@@ -8346,8 +8645,8 @@ class RoomClient {
     }
 
     handleCM(uid) {
-        const words = uid.split('___');
-        let peer_id = words[1] + '___pVideo';
+        const peerId = this.extractPeerIdFromUid(uid, 'video');
+        let peer_id = peerId + '___pVideo';
         let btnCm = this.getId(uid);
         if (btnCm) {
             btnCm.addEventListener('click', (e) => {
@@ -8369,8 +8668,8 @@ class RoomClient {
     // ###################################################
 
     handleAU(uid) {
-        const words = uid.split('__');
-        let peer_id = words[0] + '___pAudio';
+        const peerId = uid.endsWith('__audio') ? uid.slice(0, -'__audio'.length) : uid.split('__')[0];
+        let peer_id = peerId + '___pAudio';
         let btnAU = this.getId(uid);
         if (btnAU) {
             btnAU.addEventListener('click', (e) => {
@@ -8473,8 +8772,8 @@ class RoomClient {
     // ####################################################
 
     async peerAction(from_peer_name, id, action, emit = true, broadcast = false, info = true, msg = '') {
-        const words = id.split('___');
-        const peer_id = words[0];
+        const sepIdx = typeof id === 'string' ? id.lastIndexOf('___') : -1;
+        const peer_id = sepIdx !== -1 ? id.slice(0, sepIdx) : id;
 
         if (emit) {
             // send...

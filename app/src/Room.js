@@ -552,7 +552,7 @@ module.exports = class Room {
             enableUdp: true,
             enableTcp: true,
             preferUdp: true,
-            iceConsentTimeout: 20,
+            iceConsentTimeout: 35,
             initialAvailableOutgoingBitrate,
         };
 
@@ -581,12 +581,13 @@ module.exports = class Room {
         const { peer_name } = peer;
 
         transport.on('icestatechange', (iceState) => {
-            if (iceState === 'disconnected' || iceState === 'closed') {
-                log.debug('Transport closed "icestatechange" event', {
-                    peer_name: peer_name,
-                    transport_id: id,
-                    iceState: iceState,
-                });
+            log.debug('Transport "icestatechange" event', {
+                peer_name: peer_name,
+                transport_id: id,
+                iceState: iceState,
+            });
+            // Do not close on transient 'disconnected'; allow ICE restart or iceConsentTimeout.
+            if (iceState === 'closed' && !transport.closed) {
                 transport.close();
             }
         });
@@ -600,7 +601,7 @@ module.exports = class Room {
         });
 
         transport.on('dtlsstatechange', (dtlsState) => {
-            if (dtlsState === 'failed' || dtlsState === 'closed') {
+            if ((dtlsState === 'failed' || dtlsState === 'closed') && !transport.closed) {
                 log.debug('Transport closed "dtlsstatechange" event', {
                     peer_name: peer_name,
                     transport_id: id,
@@ -610,12 +611,22 @@ module.exports = class Room {
             }
         });
 
-        transport.on('close', () => {
+        const onTransportClosed = () => {
             log.debug('Transport closed', {
                 peer_name: peer_name,
-                transport_id: transport.id,
+                transport_id: id,
             });
-        });
+            peer.delTransport(id);
+            if (this.peers.has(socket_id)) {
+                this.sendTo(socket_id, 'transportClosed', { transport_id: id });
+            }
+        };
+
+        if (transport.observer && typeof transport.observer.on === 'function') {
+            transport.observer.on('close', onTransportClosed);
+        } else {
+            transport.on('close', onTransportClosed);
+        }
 
         return {
             id: id,

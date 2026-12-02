@@ -185,6 +185,7 @@ const microphoneSelect = getId('microphoneSelect');
 const initMicrophoneSelect = getId('initMicrophoneSelect');
 const speakerSelect = getId('speakerSelect');
 const initSpeakerSelect = getId('initSpeakerSelect');
+const audioProfileSelect = getId('audioProfileSelect');
 
 // ####################################################
 // DYNAMIC SETTINGS
@@ -262,6 +263,10 @@ let isRoomLocked = false;
 let initStream = null;
 
 let scriptProcessor = null;
+let micAudioContext = null;
+let micAnalyserNode = null;
+let micSourceNode = null;
+let micVolumeRaf = null;
 
 // window.location.origin + '/join/' + roomId
 // window.location.origin + '/join/?room=' + roomId + '&token=' + myToken
@@ -985,17 +990,32 @@ async function refreshMyVideoDevices() {
     if (videoSelect) videoSelect.selectedIndex = videoSelectIndex;
 }
 
+function restoreSelectByDeviceId(selectEl, previousValue, fallbackIndex = 0) {
+    if (!selectEl) return;
+    if (previousValue && Array.from(selectEl.options).some((opt) => opt.value === previousValue)) {
+        selectEl.value = previousValue;
+        return;
+    }
+    if (selectEl.options.length > 0) {
+        selectEl.selectedIndex = Math.min(Math.max(0, fallbackIndex), selectEl.options.length - 1);
+    }
+}
+
 async function refreshMyAudioDevices() {
     if (!isAudioAllowed) return;
-    const initMicrophoneSelectIndex = initMicrophoneSelect ? initMicrophoneSelect.selectedIndex : 0;
-    const initSpeakerSelectIndex = initSpeakerSelect ? initSpeakerSelect.selectedIndex : 0;
-    const microphoneSelectIndex = microphoneSelect ? microphoneSelect.selectedIndex : 0;
-    const speakerSelectIndex = speakerSelect ? speakerSelect.selectedIndex : 0;
+    const prevInitMic = initMicrophoneSelect ? initMicrophoneSelect.value : '';
+    const prevInitMicIdx = initMicrophoneSelect ? initMicrophoneSelect.selectedIndex : 0;
+    const prevInitSpk = initSpeakerSelect ? initSpeakerSelect.value : '';
+    const prevInitSpkIdx = initSpeakerSelect ? initSpeakerSelect.selectedIndex : 0;
+    const prevMic = microphoneSelect ? microphoneSelect.value : '';
+    const prevMicIdx = microphoneSelect ? microphoneSelect.selectedIndex : 0;
+    const prevSpk = speakerSelect ? speakerSelect.value : '';
+    const prevSpkIdx = speakerSelect ? speakerSelect.selectedIndex : 0;
     await initEnumerateAudioDevices();
-    if (initMicrophoneSelect) initMicrophoneSelect.selectedIndex = initMicrophoneSelectIndex;
-    if (initSpeakerSelect) initSpeakerSelect.selectedIndex = initSpeakerSelectIndex;
-    if (microphoneSelect) microphoneSelect.selectedIndex = microphoneSelectIndex;
-    if (speakerSelect) speakerSelect.selectedIndex = speakerSelectIndex;
+    restoreSelectByDeviceId(initMicrophoneSelect, prevInitMic, prevInitMicIdx);
+    restoreSelectByDeviceId(initSpeakerSelect, prevInitSpk, prevInitSpkIdx);
+    restoreSelectByDeviceId(microphoneSelect, prevMic, prevMicIdx);
+    restoreSelectByDeviceId(speakerSelect, prevSpk, prevSpkIdx);
 }
 
 async function initEnumerateVideoDevices() {
@@ -1160,31 +1180,72 @@ function setupInitButtons() {
 async function getMicrophoneVolumeIndicator(stream) {
     if (isAudioContextSupported() && hasAudioTrack(stream)) {
         stopMicrophoneProcessing();
-        const audioContext = new (window.AudioContext || window.webkitAudioContext)();
-        const microphone = audioContext.createMediaStreamSource(stream);
-        scriptProcessor = audioContext.createScriptProcessor(1024, 1, 1);
-        scriptProcessor.onaudioprocess = function (event) {
-            const inputBuffer = event.inputBuffer.getChannelData(0);
-            let sum = 0;
-            for (let i = 0; i < inputBuffer.length; i++) {
-                sum += inputBuffer[i] * inputBuffer[i];
-            }
-            const rms = Math.sqrt(sum / inputBuffer.length);
-            const volume = Math.max(0, Math.min(1, rms * 10));
-            updateVolumeIndicator(volume);
-        };
-        microphone.connect(scriptProcessor);
-        scriptProcessor.connect(audioContext.destination);
+        try {
+            const AudioCtx = window.AudioContext || window.webkitAudioContext;
+            micAudioContext = new AudioCtx();
+            micSourceNode = micAudioContext.createMediaStreamSource(stream);
+            micAnalyserNode = micAudioContext.createAnalyser();
+            micAnalyserNode.fftSize = 512;
+            micSourceNode.connect(micAnalyserNode);
+
+            const dataArray = new Float32Array(micAnalyserNode.fftSize);
+            let lastDraw = 0;
+            const tick = (now) => {
+                if (!micAnalyserNode) return;
+                if (now - lastDraw >= 60) {
+                    lastDraw = now;
+                    micAnalyserNode.getFloatTimeDomainData(dataArray);
+                    let sum = 0;
+                    for (let i = 0; i < dataArray.length; i++) {
+                        sum += dataArray[i] * dataArray[i];
+                    }
+                    const rms = Math.sqrt(sum / dataArray.length);
+                    const volume = Math.max(0, Math.min(1, rms * 10));
+                    updateVolumeIndicator(volume);
+                }
+                micVolumeRaf = requestAnimationFrame(tick);
+            };
+            micVolumeRaf = requestAnimationFrame(tick);
+        } catch (err) {
+            console.warn('Microphone volume indicator unavailable:', err);
+            stopMicrophoneProcessing();
+        }
     }
 }
 
 function stopMicrophoneProcessing() {
+    if (micVolumeRaf !== null) {
+        cancelAnimationFrame(micVolumeRaf);
+        micVolumeRaf = null;
+    }
     if (scriptProcessor) {
-        scriptProcessor.disconnect();
+        try {
+            scriptProcessor.disconnect();
+        } catch {}
         scriptProcessor = null;
     }
+    if (micSourceNode) {
+        try {
+            micSourceNode.disconnect();
+        } catch {}
+        micSourceNode = null;
+    }
+    if (micAnalyserNode) {
+        try {
+            micAnalyserNode.disconnect();
+        } catch {}
+        micAnalyserNode = null;
+    }
+    if (micAudioContext) {
+        const ctx = micAudioContext;
+        micAudioContext = null;
+        if (typeof ctx.close === 'function' && ctx.state !== 'closed') {
+            ctx.close().catch(() => {});
+        }
+    }
     bars.forEach((bar) => {
-        bar.classList.toggle('inactive');
+        bar.classList.remove('active');
+        bar.classList.add('inactive');
     });
 }
 
@@ -2330,6 +2391,21 @@ function handleButtons() {
     speakerTestBtn.onclick = () => {
         sound('ring', true);
     };
+    const copyDiagnosticsBtn = getId('copyDiagnosticsBtn');
+    if (copyDiagnosticsBtn) {
+        copyDiagnosticsBtn.onclick = async () => {
+            const report = rc && typeof rc.getDiagnosticsReport === 'function' ? rc.getDiagnosticsReport() : '{}';
+            try {
+                if (navigator.clipboard?.writeText) {
+                    await navigator.clipboard.writeText(report);
+                    userLog('success', 'Call diagnostics copied to clipboard', 'top-end', 4000);
+                    return;
+                }
+            } catch {}
+            console.info('[BudaBit Call Diagnostics]\n' + report);
+            userLog('info', 'Diagnostics printed to browser console', 'top-end', 5000);
+        };
+    }
     roomId.onclick = () => {
         DetectRTC.isMobileDevice ? shareRoom(true) : copyRoomURL();
     };
@@ -3133,27 +3209,64 @@ function handleSelects() {
         e.target.blur();
     };
     // audio options
+    function setCustomAudioProfile() {
+        if (audioProfileSelect && audioProfileSelect.value !== 'custom') {
+            audioProfileSelect.value = 'custom';
+            localStorageSettings.mic_audio_profile = 'custom';
+        }
+    }
+    if (audioProfileSelect) {
+        audioProfileSelect.onchange = (e) => {
+            const profile = e.currentTarget.value;
+            localStorageSettings.mic_audio_profile = profile;
+            if (profile === 'voice') {
+                switchAutoGainControl.checked = true;
+                switchEchoCancellation.checked = true;
+                switchNoiseSuppression.checked = true;
+                localStorageSettings.mic_auto_gain_control = true;
+                localStorageSettings.mic_echo_cancellations = true;
+                localStorageSettings.mic_noise_suppression = true;
+            } else if (profile === 'studio') {
+                switchAutoGainControl.checked = false;
+                switchEchoCancellation.checked = false;
+                switchNoiseSuppression.checked = false;
+                localStorageSettings.mic_auto_gain_control = false;
+                localStorageSettings.mic_echo_cancellations = false;
+                localStorageSettings.mic_noise_suppression = false;
+            }
+            lS.setSettings(localStorageSettings);
+            if (rc && rc.producerExist(RoomClient.mediaType.audio)) {
+                rc.closeThenProduce(RoomClient.mediaType.audio, microphoneSelect.value);
+            }
+            e.target.blur();
+        };
+    }
     switchAutoGainControl.onchange = (e) => {
+        setCustomAudioProfile();
         localStorageSettings.mic_auto_gain_control = e.currentTarget.checked;
         lS.setSettings(localStorageSettings);
         e.target.blur();
     };
     switchEchoCancellation.onchange = (e) => {
+        setCustomAudioProfile();
         localStorageSettings.mic_echo_cancellations = e.currentTarget.checked;
         lS.setSettings(localStorageSettings);
         e.target.blur();
     };
     switchNoiseSuppression.onchange = (e) => {
+        setCustomAudioProfile();
         localStorageSettings.mic_noise_suppression = e.currentTarget.checked;
         lS.setSettings(localStorageSettings);
         e.target.blur();
     };
     sampleRateSelect.onchange = (e) => {
+        setCustomAudioProfile();
         localStorageSettings.mic_sample_rate = e.currentTarget.selectedIndex;
         lS.setSettings(localStorageSettings);
         e.target.blur();
     };
     sampleSizeSelect.onchange = (e) => {
+        setCustomAudioProfile();
         localStorageSettings.mic_sample_size = e.currentTarget.selectedIndex;
         lS.setSettings(localStorageSettings);
         e.target.blur();
@@ -3164,6 +3277,7 @@ function handleSelects() {
         e.target.blur();
     };
     micLatencyRange.oninput = (e) => {
+        setCustomAudioProfile();
         localStorageSettings.mic_latency = e.currentTarget.value;
         lS.setSettings(localStorageSettings);
         micLatencyValue.innerText = e.currentTarget.value;
@@ -3605,12 +3719,34 @@ function loadSettingsFromLocalStorage() {
     selectTheme.disabled = themeCustom.keep;
     themeCustom.input.value = themeCustom.color;
 
-    switchAutoGainControl.checked = localStorageSettings.mic_auto_gain_control;
-    switchEchoCancellation.checked = localStorageSettings.mic_echo_cancellations;
-    switchNoiseSuppression.checked = localStorageSettings.mic_noise_suppression;
-    sampleRateSelect.selectedIndex = localStorageSettings.mic_sample_rate;
-    sampleSizeSelect.selectedIndex = localStorageSettings.mic_sample_size;
-    channelCountSelect.selectedIndex = localStorageSettings.mic_channel_count;
+    const savedAudioProfile =
+        localStorageSettings.mic_audio_profile === 'studio' || localStorageSettings.mic_audio_profile === 'custom'
+            ? localStorageSettings.mic_audio_profile
+            : 'voice';
+    if (audioProfileSelect) {
+        audioProfileSelect.value = savedAudioProfile;
+    }
+    localStorageSettings.mic_audio_profile = savedAudioProfile;
+
+    if (savedAudioProfile === 'voice') {
+        switchAutoGainControl.checked = true;
+        switchEchoCancellation.checked = true;
+        switchNoiseSuppression.checked = true;
+    } else if (savedAudioProfile === 'studio') {
+        switchAutoGainControl.checked = false;
+        switchEchoCancellation.checked = false;
+        switchNoiseSuppression.checked = false;
+    } else {
+        switchAutoGainControl.checked =
+            localStorageSettings.mic_auto_gain_control !== undefined
+                ? localStorageSettings.mic_auto_gain_control
+                : true;
+        switchEchoCancellation.checked = localStorageSettings.mic_echo_cancellations;
+        switchNoiseSuppression.checked = localStorageSettings.mic_noise_suppression;
+    }
+    sampleRateSelect.selectedIndex = localStorageSettings.mic_sample_rate || 0;
+    sampleSizeSelect.selectedIndex = localStorageSettings.mic_sample_size || 0;
+    channelCountSelect.selectedIndex = localStorageSettings.mic_channel_count || 0;
 
     micLatencyRange.value = localStorageSettings.mic_latency || 50;
     micLatencyValue.innerText = localStorageSettings.mic_latency || 50;

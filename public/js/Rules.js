@@ -124,7 +124,6 @@ function handleRules(isPresenter) {
         BUTTONS.settings.broadcastingButton = false;
         BUTTONS.settings.lobbyButton = false;
         BUTTONS.settings.sendEmailInvitation = false;
-        BUTTONS.settings.micOptionsButton = false;
         BUTTONS.settings.tabRTMPStreamingBtn = false;
         BUTTONS.settings.tabModerator = false;
         BUTTONS.videoOff.muteAudioButton = false;

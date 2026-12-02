@@ -48,7 +48,7 @@ module.exports = class Peer {
     // UPDATE PEER INFO
     // ####################################################
 
-    updatePeerInfo(data) {
+    updatePeerInfo(data, allowPrivileged = false) {
         // don't log  peer data
         // log.debug('Update peer info', data);
         switch (data.type) {
@@ -79,6 +79,7 @@ module.exports = class Peer {
                 this.peer_video_privacy = data.status;
                 break;
             case 'presenter':
+                if (!allowPrivileged) return false;
                 this.peer_info.peer_presenter = data.status;
                 this.peer_presenter = data.status;
                 break;
@@ -91,8 +92,9 @@ module.exports = class Peer {
                 this.peer_audio_volume = data.volume;
                 break;
             default:
-                break;
+                return false;
         }
+        return true;
     }
 
     // ####################################################
