@@ -89,11 +89,19 @@ class LocalStorage {
     // ####################################################
 
     setItemLocalStorage(key, value) {
-        localStorage.setItem(key, value);
+        try {
+            localStorage.setItem(key, value);
+        } catch {
+            // Storage may be unavailable in restricted contexts.
+        }
     }
 
     setObjectLocalStorage(name, object) {
-        localStorage.setItem(name, JSON.stringify(object));
+        try {
+            localStorage.setItem(name, JSON.stringify(object));
+        } catch {
+            // Storage may be unavailable in restricted contexts.
+        }
     }
 
     setSettings(settings) {
@@ -158,10 +166,18 @@ class LocalStorage {
     }
 
     getItemLocalStorage(key) {
-        localStorage.getItem(key);
+        try {
+            return localStorage.getItem(key);
+        } catch {
+            return null;
+        }
     }
 
     getObjectLocalStorage(name) {
-        return JSON.parse(localStorage.getItem(name));
+        try {
+            return JSON.parse(localStorage.getItem(name));
+        } catch {
+            return null;
+        }
     }
 }

@@ -1,7 +1,12 @@
 'use strict';
 
 const brandDataKey = 'brandData';
-const brandData = window.sessionStorage.getItem(brandDataKey);
+let brandData = null;
+try {
+    brandData = window.sessionStorage.getItem(brandDataKey);
+} catch {
+    brandData = null;
+}
 
 const title = document.getElementById('title');
 const icon = document.getElementById('icon');
@@ -119,7 +124,11 @@ async function getBrand() {
                     serverBrand: serverBrand,
                     clientBrand: BRAND,
                 });
-                window.sessionStorage.setItem(brandDataKey, JSON.stringify(serverBrand));
+                try {
+                    window.sessionStorage.setItem(brandDataKey, JSON.stringify(serverBrand));
+                } catch {
+                    // Restricted/opaque storage contexts cannot persist brand cache.
+                }
             }
         } catch (error) {
             console.error('FETCH GET BRAND ERROR', error.message);

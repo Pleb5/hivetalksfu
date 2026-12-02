@@ -308,7 +308,11 @@ let quill = null;
 document.addEventListener('DOMContentLoaded', function () {
     hide(loadingDiv);
     peer_name = peer_name || generateRandomName();
-    window.localStorage.peer_name = peer_name;
+    try {
+        window.localStorage.peer_name = peer_name;
+    } catch {
+        // Storage may be unavailable in restricted/opaque contexts.
+    }
     show(loadingDiv);
     initClient();
 });
