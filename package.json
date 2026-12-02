@@ -10,7 +10,7 @@
         "start": "node app/src/Server.js",
         "start-dev": "nodemon app/src/Server.js",
         "debug": "DEBUG='mediasoup*' node app/src/Server.js",
-        "compile": "esbuild public/sfu/MediasoupClientCompile.js --bundle --platform=browser --target=es2022 --outfile=public/sfu/MediasoupClient.js",
+        "compile": "esbuild public/sfu/MediasoupClientCompile.js --bundle --platform=browser --target=es2022 --outfile=public/sfu/MediasoupClient.js && esbuild public/js/NostrCallAuthCompile.js --bundle --platform=browser --target=es2022 --outfile=public/js/NostrCallAuth.js",
         "lint": "npx prettier --write .",
         "docker-build": "docker build --tag hivetalk/sfu:latest .",
         "docker-rmi": "docker images |grep '<none>' |awk '{print $3}' |xargs docker rmi",
@@ -81,6 +81,7 @@
         "mediasoup": "3.14.16",
         "mediasoup-client": "3.23.2",
         "nodemailer": "^10.5.0",
+        "nostr-tools": "^2.26.1",
         "openai": "^4.71.1",
         "qs": "6.17.1",
         "socket.io": "^4.8.1",
@@ -89,6 +90,7 @@
     },
     "overrides": {
         "serialize-javascript": "^7.0.5",
+        "tar": "^8.0.5",
         "uuid": "11.1.1"
     },
     "devDependencies": {

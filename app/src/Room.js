@@ -54,6 +54,7 @@ module.exports = class Room {
         this.videoAIEnabled = config?.videoAI?.enabled || false;
         this.peers = new Map();
         this.bannedPeers = [];
+        this.bannedPubkeys = new Set();
         this.webRtcTransport = config.mediasoup.webRtcTransport;
         this.router = null;
         this.routerSettings = config.mediasoup.router;
@@ -522,6 +523,36 @@ module.exports = class Room {
             });
         });
         return producerList;
+    }
+
+    addBannedPubkey(pubkey) {
+        if (typeof pubkey === 'string' && /^[0-9a-f]{64}$/i.test(pubkey.trim())) {
+            this.bannedPubkeys.add(pubkey.trim().toLowerCase());
+        }
+    }
+
+    isBannedPubkey(pubkey) {
+        if (typeof pubkey !== 'string' || !pubkey.trim()) return false;
+        return this.bannedPubkeys.has(pubkey.trim().toLowerCase());
+    }
+
+    async forceMutePeer(peerId) {
+        const peer = this.getPeer(peerId);
+        if (!peer) return false;
+        await peer.pauseAudioProducers();
+        peer.updatePeerInfo({ type: 'audio', status: false });
+        return true;
+    }
+
+    async forceMuteAllExcept(senderId) {
+        const mutedIds = [];
+        for (const [peerId, peer] of this.peers.entries()) {
+            if (peerId === senderId || peer.community_owner || peer.peer_presenter) continue;
+            await peer.pauseAudioProducers();
+            peer.updatePeerInfo({ type: 'audio', status: false });
+            mutedIds.push(peerId);
+        }
+        return mutedIds;
     }
 
     async removePeer(socket_id) {

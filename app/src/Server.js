@@ -89,6 +89,7 @@ const checkXSS = require('./XSS.js');
 const Host = require('./Host');
 const Room = require('./Room');
 const Peer = require('./Peer');
+const { BudabitAuthManager } = require('./BudabitAuth');
 const ServerApi = require('./ServerApi');
 const Logger = require('./Logger');
 const Validator = require('./Validator');
@@ -696,6 +697,81 @@ function startServer() {
             version: packageJson.version,
             revision: config.deployment.revision,
         });
+    });
+
+    const budabitAuth = new BudabitAuthManager({
+        communityAddress: config.budabit?.communityAddress,
+        relays: config.budabit?.communityRelays,
+    });
+
+    function isAllowedBudabitAuthOrigin(origin) {
+        if (!origin) return true; // Native mobile / non-browser clients
+        try {
+            const url = new URL(origin);
+            if (url.protocol === 'http:' && (url.hostname === 'localhost' || url.hostname === '127.0.0.1')) {
+                return true;
+            }
+            if (url.protocol !== 'https:') return false;
+            const host = url.hostname.toLowerCase();
+            return (
+                host === 'budabit.club' ||
+                host.endsWith('.budabit.club') ||
+                host.endsWith('.nsite.run') ||
+                host.endsWith('.nsite.lol') ||
+                host === 'blossom.primal.net' ||
+                host === 'blossom.budabit.club'
+            );
+        } catch {
+            return false;
+        }
+    }
+
+    function applyBudabitAuthCors(req, res) {
+        const origin = req.headers.origin;
+        if (origin && isAllowedBudabitAuthOrigin(origin)) {
+            res.setHeader('Access-Control-Allow-Origin', origin);
+            res.setHeader('Vary', 'Origin');
+            res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+            res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+            return true;
+        }
+        return !origin;
+    }
+
+    app.options('/budabit-auth/*', (req, res) => {
+        if (!applyBudabitAuthCors(req, res)) return res.sendStatus(403);
+        return res.sendStatus(204);
+    });
+
+    app.post('/budabit-auth/challenge', (req, res) => {
+        if (!applyBudabitAuthCors(req, res)) return res.status(403).json({ error: 'Origin not allowed' });
+        const roomId = checkXSS(req.body?.room_id);
+        if (!Validator.isValidRoomName(roomId) || !hasAllowedRoomPrefix(roomId)) {
+            return res.status(400).json({ error: 'Invalid room_id' });
+        }
+        try {
+            const issued = budabitAuth.createChallenge(roomId);
+            return res.status(200).json(issued);
+        } catch (err) {
+            return res.status(400).json({ error: err.message });
+        }
+    });
+
+    app.post('/budabit-auth/exchange', async (req, res) => {
+        if (!applyBudabitAuthCors(req, res)) return res.status(403).json({ error: 'Origin not allowed' });
+        const roomId = checkXSS(req.body?.room_id);
+        if (!Validator.isValidRoomName(roomId) || !hasAllowedRoomPrefix(roomId)) {
+            return res.status(400).json({ error: 'Invalid room_id' });
+        }
+        try {
+            const result = await budabitAuth.exchangeSignedEvent({
+                event: req.body?.event,
+                roomId,
+            });
+            return res.status(200).json(result);
+        } catch (err) {
+            return res.status(401).json({ error: err.message || 'Authentication failed' });
+        }
     });
 
     app.get('/source', (req, res) => {
@@ -1845,10 +1921,22 @@ function startServer() {
 
             data.room_id = socket.room_id;
             data.peer_info.peer_id = socket.id;
+            const joinTicket = typeof dataObject?.peer_info?.join_ticket === 'string' ? dataObject.peer_info.join_ticket : '';
+            data.peer_info.join_ticket = '';
             data.peer_info.peer_pubkey = '';
             data.peer_info.peer_npub = '';
             data.peer_info.peer_lnaddress = '';
             data.peer_info.peer_url = '';
+            data.peer_info.community_role = 'unknown';
+            data.peer_info.community_owner = false;
+
+            const verifiedIdentity = joinTicket ? budabitAuth.redeemJoinTicket(joinTicket, socket.room_id) : null;
+            if (verifiedIdentity) {
+                data.peer_info.peer_pubkey = verifiedIdentity.pubkey;
+                data.peer_info.peer_npub = verifiedIdentity.npub;
+                data.peer_info.community_role = verifiedIdentity.role;
+                data.peer_info.community_owner = verifiedIdentity.isOwner;
+            }
 
             // Don't log any user data
             //log.info('User joined', data);
@@ -1920,12 +2008,13 @@ function startServer() {
             }
 
             // check if banned...
-            if (room.isBanned(peer_uuid)) {
+            if (room.isBanned(peer_uuid) || (verifiedIdentity && room.isBannedPubkey(verifiedIdentity.pubkey))) {
                 log.info('[Join] - peer is banned!', {
                     room_id: data.room_id,
                     peer: {
                         name: peer_name,
                         uuid: peer_uuid,
+                        pubkey: verifiedIdentity?.pubkey || '',
                         os_name: os_name,
                         os_version: os_version,
                         browser_name: browser_name,
@@ -1935,10 +2024,13 @@ function startServer() {
                 return cb('isBanned');
             }
 
-            const isPresenter = peer_token
-                ? is_presenter
-                : (config.presenters.join_first && room.getPeers().size === 0) ||
-                  config.presenters.list.includes(peer_name);
+            const isCommunityModerator = verifiedIdentity?.role === 'moderator';
+            const isPresenter = isCommunityModerator
+                ? true
+                : peer_token
+                  ? is_presenter
+                  : (config.presenters.join_first && room.getPeers().size === 0) ||
+                    config.presenters.list.includes(peer_name);
 
             if (room.isLocked() && !isPresenter) {
                 socket.pendingJoin = data;
@@ -2010,6 +2102,57 @@ function startServer() {
             }
 
             cb(room.toJson());
+        });
+
+        socket.on('authenticateJoinTicket', async ({ join_ticket } = {}, callback) => {
+            const reply = typeof callback === 'function' ? callback : () => {};
+            if (!roomExists(socket)) return reply({ error: 'Room not found' });
+            const { room, peer } = getRoomAndPeer(socket);
+            if (!peer) return reply({ error: 'Peer not found' });
+
+            const verified = budabitAuth.redeemJoinTicket(join_ticket, socket.room_id);
+            if (!verified) {
+                return reply({ error: 'Invalid or expired join ticket' });
+            }
+
+            if (room.isBannedPubkey(verified.pubkey)) {
+                room.sendTo(socket.id, 'peerAction', {
+                    from_peer_name: 'Moderator',
+                    peer_id: socket.id,
+                    action: 'ban',
+                    broadcast: false,
+                    message: 'You are banned from this room.',
+                });
+                await room.removePeer(socket.id);
+                room.broadCast(socket.id, 'removeMe', { peer_id: socket.id, peer_name: peer.peer_name });
+                setTimeout(() => socket.disconnect(true), 150);
+                return reply({ error: 'Banned from room' });
+            }
+
+            peer.setVerifiedIdentity(verified);
+            const becamePresenter = verified.role === 'moderator';
+            if (becamePresenter) {
+                if (!(socket.room_id in presenters)) presenters[socket.room_id] = {};
+                presenters[socket.room_id][socket.id] = {
+                    peer_ip: getIpSocket(socket),
+                    peer_name: peer.peer_name,
+                    peer_uuid: peer.peer_uuid,
+                    is_presenter: true,
+                };
+                peer.updatePeerInfo({ type: 'presenter', status: true }, true);
+            }
+
+            const updatePayload = {
+                peer_id: socket.id,
+                peer_name: peer.peer_name,
+                peer_pubkey: peer.peer_pubkey,
+                peer_npub: peer.peer_npub,
+                community_role: peer.community_role,
+                community_owner: peer.community_owner,
+                peer_presenter: peer.peer_presenter,
+            };
+            room.sendToAll('peerIdentityUpdated', updatePayload);
+            return reply({ ok: true, ...updatePayload });
         });
 
         socket.on('getRouterRtpCapabilities', (_, callback) => {
@@ -2624,14 +2767,100 @@ function startServer() {
                 'geoLocation',
             ];
 
+            const room = getRoom(socket);
+            const senderPeer = getPeer(socket);
+
             if (presenterActions.some((v) => data.action === v)) {
                 const isPresenter = await isPeerPresenter(socket.room_id, socket.id);
                 if (!isPresenter) return;
+                data.from_peer_id = socket.id;
+                if (senderPeer?.peer_name) data.from_peer_name = senderPeer.peer_name;
             }
 
-            const room = getRoom(socket);
+            // Server-side enforcement for mute, kick/eject, and ban (MiroTalkSFU fd0e3039 / 3cba033c)
+            if (data.action === 'mute') {
+                if (data.broadcast) {
+                    const mutedIds = await room.forceMuteAllExcept(socket.id);
+                    for (const targetId of mutedIds) {
+                        const targetPeer = room.getPeer(targetId);
+                        if (!targetPeer) continue;
+                        room.sendTo(targetId, 'peerAction', { ...data, peer_id: targetId, broadcast: false });
+                        room.sendToAll('updatePeerInfo', {
+                            peer_id: targetId,
+                            peer_name: targetPeer.peer_name,
+                            peer_presenter: targetPeer.peer_presenter,
+                            type: 'audio',
+                            status: false,
+                            broadcast: true,
+                        });
+                    }
+                    return;
+                }
+                const targetPeer = room.getPeer(data.peer_id);
+                if (!targetPeer) return;
+                if (targetPeer.community_owner && !senderPeer?.community_owner && data.peer_id !== socket.id) return;
+                await room.forceMutePeer(data.peer_id);
+                room.sendTo(data.peer_id, 'peerAction', data);
+                room.sendToAll('updatePeerInfo', {
+                    peer_id: data.peer_id,
+                    peer_name: targetPeer.peer_name,
+                    peer_presenter: targetPeer.peer_presenter,
+                    type: 'audio',
+                    status: false,
+                    broadcast: true,
+                });
+                return;
+            }
 
-            if (data.action === 'ban') room.addBannedPeer(data.to_peer_uuid);
+            if (data.action === 'eject' || data.action === 'ban') {
+                const targetIds = data.broadcast
+                    ? Array.from(room.getPeers().keys()).filter((id) => {
+                          if (id === socket.id) return false;
+                          const p = room.getPeer(id);
+                          return !(p && (p.community_owner || p.peer_presenter));
+                      })
+                    : [data.peer_id];
+
+                for (const targetId of targetIds) {
+                    if (!targetId || targetId === socket.id) continue;
+                    const targetPeer = room.getPeer(targetId);
+                    if (!targetPeer) continue;
+                    if (targetPeer.community_owner && !senderPeer?.community_owner) continue;
+
+                    if (data.action === 'ban') {
+                        room.addBannedPeer(targetPeer.peer_uuid || data.to_peer_uuid);
+                        if (targetPeer.peer_pubkey) room.addBannedPubkey(targetPeer.peer_pubkey);
+                    }
+
+                    room.sendTo(targetId, 'peerAction', {
+                        ...data,
+                        peer_id: targetId,
+                        broadcast: false,
+                        message:
+                            data.message ||
+                            (data.action === 'ban'
+                                ? 'You were banned by a community moderator.'
+                                : 'You were removed by a community moderator.'),
+                    });
+
+                    if (presenters[socket.room_id]?.[targetId]) {
+                        delete presenters[socket.room_id][targetId];
+                    }
+                    const targetName = targetPeer.peer_name;
+                    await room.removePeer(targetId);
+                    room.broadCast(targetId, 'removeMe', { peer_id: targetId, peer_name: targetName });
+
+                    const targetSocket = io.sockets.sockets.get(targetId);
+                    if (targetSocket) {
+                        setTimeout(() => {
+                            try {
+                                targetSocket.disconnect(true);
+                            } catch {}
+                        }, 150);
+                    }
+                }
+                return;
+            }
 
             data.broadcast
                 ? room.broadCast(socket.id, 'peerAction', data)

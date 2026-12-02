@@ -94,14 +94,15 @@
     <script defer src="/socket.io/socket.io.js"></script>
     <script defer src="../sfu/MediasoupClient.js"></script>
     <script defer src="https://cdn.jsdelivr.net/npm/xss@1.0.15/dist/xss.min.js"></script>
-    <script defer src="../js/LocalStorage.js"></script>
-    <script defer src="../js/Rules.js"></script>
+    <script defer src="../js/LocalStorage.js?v=20261202-1"></script>
+    <script defer src="../js/Rules.js?v=20261202-1"></script>
     <script defer src="../js/Helpers.js"></script>
     <script defer src="../js/SpeechRec.js"></script>
     <script defer src="../js/Transcription.js"></script>
     <script defer src="../js/VideoGrid.js"></script>
-    <script defer src="../js/RoomClient.js?v=20261126-fs5"></script>
-    <script defer src="../js/Room.js"></script>
+    <script defer src="../js/NostrCallAuth.js?v=20261202-1"></script>
+    <script defer src="../js/RoomClient.js?v=20261202-1"></script>
+    <script defer src="../js/Room.js?v=20261202-1"></script>
     <script defer src="https://cdn.jsdelivr.net/npm/marked@18.0.6/lib/marked.umd.js"></script>
     <script defer src="https://cdn.jsdelivr.net/npm/detectrtc@1.4.1/DetectRTC.min.js"></script>
     <script defer src="https://cdn.jsdelivr.net/npm/qrious@4.0.2/dist/qrious.min.js"></script>
@@ -183,8 +184,45 @@
         <button id="stopScreenButton" class="hidden"><i class="fas fa-stop-circle"></i></button>
         <button id="raiseHandButton" class="hidden"><i class="fas fa-hand-paper"></i></button>
         <button id="lowerHandButton" class="hidden"><i id="lowerHandIcon" class="fas fa-hand-paper"></i></button>
+        <button id="muteAllToolbarButton" class="hidden" title="Mute all participants"><i class="fas fa-volume-xmark"></i></button>
+        <button id="nostrSignInButton" class="hidden" title="Sign in with Nostr"><i class="fas fa-key"></i></button>
         <button id="chatButton" class="hidden"><i class="fas fa-comments"></i></button>
         <button id="exitButton" class="hidden"><i class="fa-solid fa-phone-slash"></i></button>
+    </div>
+
+    <div id="nostrAuthModal" class="nostr-auth-modal hidden" role="dialog" aria-modal="true" aria-labelledby="nostrAuthTitle">
+        <div class="nostr-auth-card">
+            <div class="nostr-auth-header">
+                <h3 id="nostrAuthTitle">Sign in with Nostr</h3>
+                <button id="nostrAuthCloseBtn" type="button" class="nostr-auth-btn" style="padding: 4px 10px;">✕</button>
+            </div>
+            <p class="nostr-auth-status" style="opacity: 0.85;">
+                Verify your Nostr identity to display your BudaBit Member or Moderator badge and unlock moderator controls.
+            </p>
+            <div class="nostr-auth-tabs">
+                <button id="nostrTabNip46" type="button" class="nostr-auth-tab active">Nostr Connect (NIP-46)</button>
+                <button id="nostrTabNip07" type="button" class="nostr-auth-tab">Extension (NIP-07)</button>
+                <button id="nostrTabBunker" type="button" class="nostr-auth-tab">bunker://</button>
+            </div>
+            <div id="nostrPanelNip46" style="display: flex; flex-direction: column; gap: 10px;">
+                <div class="nostr-qr-box">
+                    <div id="nostrConnectQr"></div>
+                </div>
+                <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                    <a id="nostrOpenSignerLink" class="nostr-auth-btn primary" href="#" style="flex: 1;">Open in signer app</a>
+                    <button id="nostrCopyConnectBtn" type="button" class="nostr-auth-btn">Copy URI</button>
+                </div>
+                <button id="nostrRetryConnectBtn" type="button" class="nostr-auth-btn hidden">Approved in your signer? Tap to retry</button>
+            </div>
+            <div id="nostrPanelNip07" style="display: none; flex-direction: column; gap: 10px;">
+                <button id="nostrSignNip07Btn" type="button" class="nostr-auth-btn primary">Sign in with Browser Extension</button>
+            </div>
+            <div id="nostrPanelBunker" style="display: none; flex-direction: column; gap: 10px;">
+                <input id="nostrBunkerInput" class="nostr-auth-input" type="text" placeholder="bunker://..." autocomplete="off" />
+                <button id="nostrSignBunkerBtn" type="button" class="nostr-auth-btn primary">Connect Bunker</button>
+            </div>
+            <p id="nostrAuthStatus" class="nostr-auth-status"></p>
+        </div>
     </div>
 
     <div id="emojiPickerContainer" class="roomEmoji fadein">

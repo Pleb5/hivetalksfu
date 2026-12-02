@@ -1279,6 +1279,7 @@ class RoomClient {
     initSockets() {
         this.socket.on('consumerClosed', this.handleConsumerClosed);
         this.socket.on('transportClosed', this.handleTransportClosed);
+        this.socket.on('peerIdentityUpdated', this.handlePeerIdentityUpdated);
         this.socket.on('setVideoOff', this.handleSetVideoOff);
         this.socket.on('removeMe', this.handleRemoveMe);
         this.socket.on('refreshParticipantsCount', this.handleRefreshParticipantsCount);
@@ -1329,6 +1330,136 @@ class RoomClient {
             void this.recoverTransport('producer', transport_id);
         } else if (this.consumerTransport && this.consumerTransport.id === transport_id) {
             void this.recoverTransport('consumer', transport_id);
+        }
+    };
+
+    getCommunityRoleBadgeInfo(peerInfo) {
+        const role = peerInfo?.community_role || (peerInfo?.peer_presenter ? 'moderator' : 'unknown');
+        if (role === 'moderator') {
+            return {
+                role: 'moderator',
+                cls: 'community-role-badge role-moderator',
+                label: 'Moderator',
+                title: 'Verified BudaBit community moderator',
+            };
+        }
+        if (role === 'member') {
+            return {
+                role: 'member',
+                cls: 'community-role-badge role-member',
+                label: 'Member',
+                title: 'Verified BudaBit community member',
+            };
+        }
+        if (role === 'non-member') {
+            return {
+                role: 'non-member',
+                cls: 'community-role-badge role-non-member',
+                label: 'Not a member',
+                title: 'Verified Nostr account (not listed as a BudaBit member)',
+            };
+        }
+        return {
+            role: 'unknown',
+            cls: 'community-role-badge role-unknown',
+            label: 'Membership unknown',
+            title: 'No Nostr account linked to this participant',
+        };
+    }
+
+    setPeerNameWithBadge(pElem, peerInfo, isLocal = false) {
+        if (!pElem) return;
+        const name = peerInfo?.peer_name || '';
+        const badgeInfo = this.getCommunityRoleBadgeInfo(peerInfo);
+        pElem.textContent = name + (isLocal ? ' (me)' : '');
+        if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+            const badge = document.createElement('span');
+            badge.className = badgeInfo.cls;
+            badge.textContent = badgeInfo.label;
+            badge.title = badgeInfo.title;
+            pElem.appendChild(badge);
+        }
+    }
+
+    attachModeratorQuickControls(tileElem, peerInfo) {
+        if (!tileElem || !peerInfo || !peerInfo.peer_id || peerInfo.peer_id === this.peer_id) return;
+        if (peerInfo.community_owner) return;
+        if (typeof document === 'undefined' || typeof document.createElement !== 'function') return;
+        const existing = tileElem.querySelector?.('.tile-mod-controls');
+        if (existing) existing.remove();
+
+        const bar = document.createElement('div');
+        bar.className = 'tile-mod-controls';
+
+        const muteBtn = document.createElement('button');
+        muteBtn.type = 'button';
+        muteBtn.className = 'tile-mod-btn';
+        muteBtn.title = `Mute ${peerInfo.peer_name}`;
+        muteBtn.textContent = 'Mute';
+        muteBtn.addEventListener('click', (event) => {
+            event.stopPropagation();
+            if (!isPresenter) return;
+            this.peerAction('me', `${peerInfo.peer_id}___pAudio`, 'mute');
+        });
+
+        const kickBtn = document.createElement('button');
+        kickBtn.type = 'button';
+        kickBtn.className = 'tile-mod-btn tile-mod-btn-kick';
+        kickBtn.title = `Kick ${peerInfo.peer_name}`;
+        kickBtn.textContent = 'Kick';
+        kickBtn.addEventListener('click', (event) => {
+            event.stopPropagation();
+            if (!isPresenter) return;
+            this.peerAction('me', `${peerInfo.peer_id}___pEject`, 'eject');
+        });
+
+        bar.appendChild(muteBtn);
+        bar.appendChild(kickBtn);
+        tileElem.appendChild(bar);
+    }
+
+    async authenticateJoinTicket(joinTicket) {
+        if (!joinTicket || !this.socket || !this._isConnected) return null;
+        const res = await this.socket.request('authenticateJoinTicket', { join_ticket: joinTicket });
+        return res;
+    }
+
+    handlePeerIdentityUpdated = (data) => {
+        if (!data?.peer_id) return;
+        const existingPeer = this.peers?.get?.(data.peer_id);
+        if (existingPeer?.peer_info) {
+            existingPeer.peer_info.peer_pubkey = data.peer_pubkey || '';
+            existingPeer.peer_info.peer_npub = data.peer_npub || '';
+            existingPeer.peer_info.community_role = data.community_role || 'unknown';
+            existingPeer.peer_info.community_owner = Boolean(data.community_owner);
+            existingPeer.peer_info.peer_presenter = Boolean(data.peer_presenter);
+        }
+        const isLocal = data.peer_id === this.peer_id;
+        if (isLocal) {
+            this.peer_info.peer_pubkey = data.peer_pubkey || '';
+            this.peer_info.peer_npub = data.peer_npub || '';
+            this.peer_info.community_role = data.community_role || 'unknown';
+            this.peer_info.community_owner = Boolean(data.community_owner);
+            this.peer_info.peer_presenter = Boolean(data.peer_presenter);
+            if (data.peer_presenter && !isPresenter) {
+                isPresenter = true;
+                if (typeof handleRules === 'function') handleRules(true);
+                const isUserPresenterEl = this.getId('isUserPresenter');
+                if (isUserPresenterEl) isUserPresenterEl.innerText = 'true';
+            }
+            const signInBtn = this.getId('nostrSignInButton');
+            if (signInBtn && data.peer_pubkey) {
+                signInBtn.title = `Signed in (${this.getCommunityRoleBadgeInfo(data).label})`;
+                signInBtn.style.color = '#10b981';
+            }
+        }
+
+        const nameEl = this.getId(data.peer_id + '__name');
+        if (nameEl) {
+            this.setPeerNameWithBadge(nameEl, data, isLocal);
+        }
+        if (typeof isParticipantsListOpen !== 'undefined' && isParticipantsListOpen && typeof getRoomParticipants === 'function') {
+            getRoomParticipants();
         }
     };
 
@@ -2384,7 +2515,7 @@ class RoomClient {
                 p = document.createElement('p');
                 p.id = this.peer_id + '__name';
                 p.className = html.userName;
-                p.innerText = (isPresenter ? '⭐️ ' : '') + this.peer_name + ' (me)';
+                this.setPeerNameWithBadge(p, this.peer_info, true);
 
                 i = document.createElement('i');
                 i.id = this.peer_id + '__hand';
@@ -2990,7 +3121,10 @@ class RoomClient {
                 p = document.createElement('p');
                 p.id = remotePeerId + '__name';
                 p.className = html.userName;
-                p.innerText = (remotePeerPresenter ? '⭐️ ' : '') + peer_name;
+                this.setPeerNameWithBadge(p, peer_info, false);
+                if (!remoteIsScreen) {
+                    this.attachModeratorQuickControls(d, peer_info);
+                }
 
                 pm = document.createElement('div');
                 pb = document.createElement('div');
@@ -3415,25 +3549,6 @@ class RoomClient {
         i.id = peer_id + '__img';
         d.appendChild(i);
 
-
-        p = document.createElement('p');
-        p.id = peer_id + '__name';
-        p.className = html.userName;
-        p.innerText = (peer_presenter ? '⭐️ ' : '') + peer_name + (remotePeer ? '' : ' (me) ');
-
-        h = document.createElement('i');
-        h.id = peer_id + '__hand';
-        h.className = html.userHand;
-
-        pm = document.createElement('div');
-        pb = document.createElement('div');
-        pm.setAttribute('id', peer_id + '__pitchMeter');
-        pb.setAttribute('id', peer_id + '__pitchBar');
-        pm.className = 'speechbar';
-        pb.className = 'bar';
-        pb.style.height = '1%';
-        pm.appendChild(pb);
-
         if (remotePeer) {
             BUTTONS.videoOff.ejectButton && vb.appendChild(ko);
             BUTTONS.videoOff.banButton && vb.appendChild(ban);
@@ -3462,7 +3577,10 @@ class RoomClient {
         p = document.createElement('p');
         p.id = peer_id + '__name';
         p.className = html.userName;
-        p.innerText = (peer_presenter ? '⭐️ ' : '') + peer_name + (remotePeer ? '' : ' (me) ');
+        this.setPeerNameWithBadge(p, peer_info, !remotePeer);
+        if (remotePeer) {
+            this.attachModeratorQuickControls(d, peer_info);
+        }
 
         h = document.createElement('i');
         h.id = peer_id + '__hand';
@@ -8346,6 +8464,25 @@ class RoomClient {
 
         const { peer_id, peer_name, audioVolume } = data;
         const audioVolumeTmp = audioVolume * 10; //10-100
+
+        // Active speaker tile highlight ring (MiroTalkSFU edbd1202 / cca86dda)
+        if (audioVolumeTmp >= 20 && typeof document !== 'undefined') {
+            const nameEl = this.getId(peer_id + '__name');
+            const tile = nameEl?.closest?.('.Camera');
+            if (tile) {
+                tile.classList.add('active-speaker');
+                if (!this._speakerTimers) this._speakerTimers = new Map();
+                const prev = this._speakerTimers.get(peer_id);
+                if (prev) clearTimeout(prev);
+                this._speakerTimers.set(
+                    peer_id,
+                    setTimeout(() => {
+                        tile.classList.remove('active-speaker');
+                        this._speakerTimers.delete(peer_id);
+                    }, 1200),
+                );
+            }
+        }
 
         let audioColorTmp = 'lime';
         if ([50, 60, 70].includes(audioVolumeTmp)) audioColorTmp = 'orange';

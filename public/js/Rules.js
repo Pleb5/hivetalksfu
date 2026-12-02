@@ -112,6 +112,13 @@ let BUTTONS = {
 
 function handleRules(isPresenter) {
     console.log('07.1 ----> IsPresenter: ' + isPresenter);
+    if (typeof document !== 'undefined' && document.body) {
+        document.body.classList.toggle('is-presenter', Boolean(isPresenter));
+        const muteAllBtn = document.getElementById('muteAllToolbarButton');
+        if (muteAllBtn) {
+            isPresenter ? show(muteAllBtn) : hide(muteAllBtn);
+        }
+    }
     if (!isRulesActive) return;
     if (!isPresenter) {
         // ##################################

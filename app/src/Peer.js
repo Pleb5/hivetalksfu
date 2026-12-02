@@ -38,10 +38,40 @@ module.exports = class Peer {
         this.peer_pubkey = peer_pubkey;
         this.peer_npub = peer_npub;
         this.peer_lnaddress = peer_lnaddress;
+        this.community_role = peer_info.community_role || 'unknown';
+        this.community_owner = Boolean(peer_info.community_owner);
+        this.peer_info.community_role = this.community_role;
+        this.peer_info.community_owner = this.community_owner;
 
         this.transports = new Map();
         this.consumers = new Map();
         this.producers = new Map();
+    }
+
+    setVerifiedIdentity({ pubkey, npub, role, isOwner }) {
+        this.peer_pubkey = pubkey || '';
+        this.peer_npub = npub || '';
+        this.community_role = role || 'unknown';
+        this.community_owner = Boolean(isOwner);
+        this.peer_info.peer_pubkey = this.peer_pubkey;
+        this.peer_info.peer_npub = this.peer_npub;
+        this.peer_info.community_role = this.community_role;
+        this.peer_info.community_owner = this.community_owner;
+    }
+
+    async pauseAudioProducers() {
+        let pausedCount = 0;
+        for (const producer of this.producers.values()) {
+            if (producer && producer.kind === 'audio' && !producer.closed && !producer.paused) {
+                try {
+                    await producer.pause();
+                    pausedCount += 1;
+                } catch (err) {
+                    log.warn('Failed to pause audio producer server-side', err.message);
+                }
+            }
+        }
+        return pausedCount;
     }
 
     // ####################################################

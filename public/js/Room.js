@@ -267,6 +267,28 @@ let micAudioContext = null;
 let micAnalyserNode = null;
 let micSourceNode = null;
 let micVolumeRaf = null;
+let pendingBudabitJoinTicket =
+    typeof window !== 'undefined' && window.BudabitCallAuth?.extractHashTicket
+        ? window.BudabitCallAuth.extractHashTicket()
+        : '';
+let activeNip46Session = null;
+let nip46RetryHintTimer = null;
+
+if (typeof window !== 'undefined') {
+    window.addEventListener('message', (event) => {
+        if (event.source !== window.parent) return;
+        const ticket = typeof event.data?.joinTicket === 'string' ? event.data.joinTicket.trim() : '';
+        if (event.data?.type === 'budabit-community-call:authTicket' && ticket) {
+            if (typeof rc !== 'undefined' && rc && rc.isConnected()) {
+                void rc.authenticateJoinTicket(ticket).catch((err) => {
+                    console.warn('Unable to authenticate joinTicket via postMessage:', err);
+                });
+            } else {
+                pendingBudabitJoinTicket = ticket;
+            }
+        }
+    });
+}
 
 // window.location.origin + '/join/' + roomId
 // window.location.origin + '/join/?room=' + roomId + '&token=' + myToken
@@ -1415,6 +1437,7 @@ function getPeerInfo() {
         peer_lnaddress: peer_lnaddress,
         peer_url: peer_url,
         peer_token: peer_token,
+        join_ticket: pendingBudabitJoinTicket || '',
         peer_presenter: isPresenter,
         peer_audio: isAudioAllowed,
         peer_audio_volume: 100,
@@ -2046,6 +2069,24 @@ let boltavatar = 'https://vanilla.hivetalk.org/images/lnwhitep.png';
 
 function roomIsReady() {
     console.log('06 ----> roomIsReady');
+    if (pendingBudabitJoinTicket && rc && rc.isConnected() && !rc.peer_info?.peer_pubkey) {
+        const ticketToUse = pendingBudabitJoinTicket;
+        pendingBudabitJoinTicket = '';
+        void rc.authenticateJoinTicket(ticketToUse).catch(() => {});
+    }
+    const nostrSignInBtn = getId('nostrSignInButton');
+    if (nostrSignInBtn) {
+        show(nostrSignInBtn);
+        if (rc?.peer_info?.peer_pubkey) {
+            const badge = rc.getCommunityRoleBadgeInfo(rc.peer_info);
+            nostrSignInBtn.title = `Signed in (${badge.label})`;
+            nostrSignInBtn.style.color = '#10b981';
+        }
+    }
+    const muteAllToolbarBtn = getId('muteAllToolbarButton');
+    if (muteAllToolbarBtn) {
+        isPresenter ? show(muteAllToolbarBtn) : hide(muteAllToolbarBtn);
+    }
     if (window.parent !== window) {
         window.parent.postMessage({ type: 'budabit-community-call:ready', room: room_id }, '*');
     }
@@ -2412,6 +2453,196 @@ function handleButtons() {
     roomSendEmail.onclick = () => {
         shareRoomByEmail();
     };
+    const muteAllToolbarBtn = getId('muteAllToolbarButton');
+    if (muteAllToolbarBtn) {
+        muteAllToolbarBtn.onclick = () => {
+            if (!isPresenter) return;
+            rc.peerAction('me', socket.id, 'mute', true, true);
+        };
+    }
+
+    // ####################################################
+    // NOSTR SIGN-IN MODAL (NIP-07 + NIP-46 + BUNKER)
+    // ####################################################
+    const nostrSignInBtn = getId('nostrSignInButton');
+    const nostrAuthModal = getId('nostrAuthModal');
+    const nostrAuthCloseBtn = getId('nostrAuthCloseBtn');
+    const nostrTabNip46 = getId('nostrTabNip46');
+    const nostrTabNip07 = getId('nostrTabNip07');
+    const nostrTabBunker = getId('nostrTabBunker');
+    const nostrPanelNip46 = getId('nostrPanelNip46');
+    const nostrPanelNip07 = getId('nostrPanelNip07');
+    const nostrPanelBunker = getId('nostrPanelBunker');
+    const nostrConnectQr = getId('nostrConnectQr');
+    const nostrOpenSignerLink = getId('nostrOpenSignerLink');
+    const nostrCopyConnectBtn = getId('nostrCopyConnectBtn');
+    const nostrRetryConnectBtn = getId('nostrRetryConnectBtn');
+    const nostrSignNip07Btn = getId('nostrSignNip07Btn');
+    const nostrBunkerInput = getId('nostrBunkerInput');
+    const nostrSignBunkerBtn = getId('nostrSignBunkerBtn');
+    const nostrAuthStatus = getId('nostrAuthStatus');
+
+    function setNostrAuthStatus(msg, isError = false) {
+        if (!nostrAuthStatus) return;
+        nostrAuthStatus.textContent = msg;
+        nostrAuthStatus.classList.toggle('error', Boolean(isError));
+    }
+
+    function stopNip46ModalSession() {
+        if (nip46RetryHintTimer) {
+            clearTimeout(nip46RetryHintTimer);
+            nip46RetryHintTimer = null;
+        }
+        if (activeNip46Session) {
+            try {
+                activeNip46Session.stop();
+            } catch {}
+            activeNip46Session = null;
+        }
+        if (nostrRetryConnectBtn) nostrRetryConnectBtn.classList.add('hidden');
+    }
+
+    function closeNostrAuthModal() {
+        stopNip46ModalSession();
+        if (nostrAuthModal) nostrAuthModal.classList.add('hidden');
+    }
+
+    async function completeCallAuth(authResult) {
+        if (!authResult?.joinTicket) throw new Error('No join ticket received');
+        await rc.authenticateJoinTicket(authResult.joinTicket);
+        const badge = rc.getCommunityRoleBadgeInfo({
+            community_role: authResult.role,
+            peer_presenter: authResult.role === 'moderator',
+        });
+        userLog('success', `Verified via Nostr (${badge.label})`, 'top-end', 4000);
+        closeNostrAuthModal();
+    }
+
+    function startNip46ConnectFlow() {
+        stopNip46ModalSession();
+        if (!window.BudabitCallAuth?.createNip46ConnectSession) {
+            setNostrAuthStatus('Nostr Connect module unavailable.', true);
+            return;
+        }
+        setNostrAuthStatus('Scan the QR code or tap "Open in signer app" to verify your identity.');
+        const session = window.BudabitCallAuth.createNip46ConnectSession({
+            roomId: room_id,
+            appName: 'BudaBit Calls',
+            onResumed: () => {
+                if (nip46RetryHintTimer) clearTimeout(nip46RetryHintTimer);
+                nip46RetryHintTimer = setTimeout(() => {
+                    if (nostrRetryConnectBtn && activeNip46Session === session) {
+                        nostrRetryConnectBtn.classList.remove('hidden');
+                    }
+                }, 10_000);
+            },
+        });
+        activeNip46Session = session;
+        if (nostrConnectQr) {
+            nostrConnectQr.innerHTML = '';
+            if (typeof QRCode !== 'undefined') {
+                new QRCode(nostrConnectQr, {
+                    text: session.uri,
+                    width: 210,
+                    height: 210,
+                    colorDark: '#0f172a',
+                    colorLight: '#ffffff',
+                });
+            }
+        }
+        if (nostrOpenSignerLink) {
+            nostrOpenSignerLink.href = session.uri;
+        }
+        if (nostrCopyConnectBtn) {
+            nostrCopyConnectBtn.onclick = async () => {
+                try {
+                    await navigator.clipboard.writeText(session.uri);
+                    setNostrAuthStatus('nostrconnect:// URI copied — paste it into your signer app.');
+                } catch {
+                    setNostrAuthStatus('Unable to copy automatically.');
+                }
+            };
+        }
+        if (nostrRetryConnectBtn) {
+            nostrRetryConnectBtn.onclick = () => {
+                session.retry();
+                setNostrAuthStatus('Retrying signer relay connection…');
+            };
+        }
+        void session
+            .waitForAuth()
+            .then((res) => completeCallAuth(res))
+            .catch((err) => {
+                if (activeNip46Session === session) {
+                    setNostrAuthStatus(err?.message || 'Nostr Connect failed or timed out.', true);
+                }
+            });
+    }
+
+    function selectNostrAuthTab(tab) {
+        stopNip46ModalSession();
+        setNostrAuthStatus('');
+        const tabs = [
+            ['nip46', nostrTabNip46, nostrPanelNip46],
+            ['nip07', nostrTabNip07, nostrPanelNip07],
+            ['bunker', nostrTabBunker, nostrPanelBunker],
+        ];
+        for (const [id, btn, panel] of tabs) {
+            if (btn) btn.classList.toggle('active', id === tab);
+            if (panel) panel.style.display = id === tab ? 'flex' : 'none';
+        }
+        if (tab === 'nip46') startNip46ConnectFlow();
+    }
+
+    if (nostrSignInBtn && nostrAuthModal) {
+        nostrSignInBtn.onclick = () => {
+            nostrAuthModal.classList.remove('hidden');
+            selectNostrAuthTab(window.nostr ? 'nip07' : 'nip46');
+        };
+    }
+    if (nostrAuthCloseBtn) nostrAuthCloseBtn.onclick = closeNostrAuthModal;
+    if (nostrAuthModal) {
+        nostrAuthModal.onclick = (e) => {
+            if (e.target === nostrAuthModal) closeNostrAuthModal();
+        };
+    }
+    if (nostrTabNip46) nostrTabNip46.onclick = () => selectNostrAuthTab('nip46');
+    if (nostrTabNip07) nostrTabNip07.onclick = () => selectNostrAuthTab('nip07');
+    if (nostrTabBunker) nostrTabBunker.onclick = () => selectNostrAuthTab('bunker');
+    if (nostrSignNip07Btn) {
+        nostrSignNip07Btn.onclick = async () => {
+            nostrSignNip07Btn.disabled = true;
+            setNostrAuthStatus('Waiting for Nostr browser extension signature…');
+            try {
+                const res = await window.BudabitCallAuth.signInWithNip07(room_id);
+                await completeCallAuth(res);
+            } catch (err) {
+                setNostrAuthStatus(err?.message || 'Extension sign-in failed.', true);
+            } finally {
+                nostrSignNip07Btn.disabled = false;
+            }
+        };
+    }
+    if (nostrSignBunkerBtn && nostrBunkerInput) {
+        nostrSignBunkerBtn.onclick = async () => {
+            const uri = nostrBunkerInput.value.trim();
+            if (!uri) {
+                setNostrAuthStatus('Enter a bunker:// URI first.', true);
+                return;
+            }
+            nostrSignBunkerBtn.disabled = true;
+            setNostrAuthStatus('Connecting to bunker signer…');
+            try {
+                const res = await window.BudabitCallAuth.signInWithBunkerUri(uri, room_id);
+                await completeCallAuth(res);
+            } catch (err) {
+                setNostrAuthStatus(err?.message || 'Bunker sign-in failed.', true);
+            } finally {
+                nostrSignBunkerBtn.disabled = false;
+            }
+        };
+    }
+
     chatButton.onclick = () => {
         rc.toggleChat();
         if (DetectRTC.isMobileDevice) {
@@ -3705,8 +3936,8 @@ function loadSettingsFromLocalStorage() {
     switchPitchBar.checked = isPitchBarEnabled;
     switchSounds.checked = isSoundEnabled;
     switchShare.checked = notify;
-    isButtonsBarOver = false;
-    const keepVisible = localStorageSettings.keep_buttons_visible || false;
+    const keepVisible = localStorageSettings.keep_buttons_visible !== false;
+    isButtonsBarOver = keepVisible;
     document.getElementById('switchKeepButtonsVisible').checked = keepVisible;
     localStorageSettings.keep_buttons_visible = keepVisible;
 
@@ -4939,7 +5170,7 @@ function getParticipantsList(peers) {
     // ONLY PRESENTER CAN EXECUTE THIS CMD
     if (!isRulesActive || isPresenter) {
         li += `
-        <div style="class="dropdown">
+        <div class="dropdown">
             <button 
                 class="dropdown-toggle" 
                 type="button" 
@@ -4987,8 +5218,9 @@ function getParticipantsList(peers) {
     for (const peer of Array.from(peers.keys())) {
         const peer_info = peers.get(peer).peer_info;
         const peer_name = peer_info.peer_name;
-        const peer_name_limited = peer_name.length > 15 ? peer_name.substring(0, 10) + '*****' : peer_name;
-        //const peer_presenter = peer_info.peer_presenter ? _PEER.presenter : _PEER.guest;
+        const peer_name_limited = peer_name;
+        const roleBadge = rc.getCommunityRoleBadgeInfo(peer_info);
+        const roleBadgeHtml = `<span class="${roleBadge.cls}" title="${roleBadge.title}">${roleBadge.label}</span>`;
         const peer_audio = peer_info.peer_audio ? _PEER.audioOn : _PEER.audioOff;
         const peer_video = peer_info.peer_video ? _PEER.videoOn : _PEER.videoOff;
         const peer_screen = peer_info.peer_screen ? _PEER.screenOn : _PEER.screenOff;
@@ -5000,15 +5232,10 @@ function getParticipantsList(peers) {
         const peer_id = peer_info.peer_id;
         const peer_pubkey = peer_info.peer_pubkey;
         let peer_npub = peer_info.peer_npub;
-        // comment out later
-        if (peer_pubkey) {
-            // only get the npub if there is a nostr pubkey
+        if (!peer_npub && peer_pubkey && typeof nip19 !== 'undefined') {
             peer_npub = nip19.npubEncode(peer_pubkey);
         }
-        //        console.log("getParticipant list - peer_name :", peer_name, ", peer_pubkey :", peer_pubkey, "npub:", peer_npub)
-        //        console.log("getParticipant list - setting avatarImg :", peer_info.peer_url)
         const avatarImg = peer_info.peer_url || getParticipantAvatar(peer_name);
-        // || rc.genAvatarSvg(peer_name, 32);
 
         const peer_chat_active = rc.chatPeerId === peer_id ? ' active' : '';
 
@@ -5027,7 +5254,7 @@ function getParticipantsList(peers) {
 
                 if (peer_npub) {
                     li += `                
-                    <a href="https://njump.me/${peer_npub}" target="_blank">
+                    <a href="https://njump.me/${peer_npub}" target="_blank" rel="noopener noreferrer">
                     <img
                     src="${avatarImg}"
                     alt="avatar" 
@@ -5039,11 +5266,11 @@ function getParticipantsList(peers) {
 
                 li += `
                     <div class="about">
-                        <div class="name">${peer_name_limited}</div>
-                        <div class="status"> <i class="fa fa-circle online"></i> online <i id="${peer_id}-unread-msg" class="fas fa-comments hidden"></i> </div>
+                        <div class="name" title="${peer_name}">${peer_name_limited}</div>
+                        <div class="status">${roleBadgeHtml} <i id="${peer_id}-unread-msg" class="fas fa-comments hidden"></i> </div>
                     </div>
 
-                    <div style="class="dropdown">
+                    <div class="dropdown">
                         <button 
                             class="dropdown-toggle" 
                             type="button" 
@@ -5057,9 +5284,9 @@ function getParticipantsList(peers) {
                         </button>
                         <ul class="dropdown-menu text-start" aria-labelledby="${peer_id}-chatDropDownMenu">`;
 
-                li += `<li><button class="ml5" id='${peer_id}___pAudioMute' onclick="rc.peerAction('me',this.id,'mute')">${_PEER.audioOn} Toggle audio</button></li>`;
-                li += `<li><button class="ml5" id='${peer_id}___pVideoHide' onclick="rc.peerAction('me',this.id,'hide')">${_PEER.videoOn} Toggle video</button></li>`;
-                li += `<li><button class="ml5" id='${peer_id}___pScreenStop' onclick="rc.peerAction('me',this.id,'stop')">${_PEER.screenOn} Toggle screen</button></li>`;
+                li += `<li><button class="ml5" id='${peer_id}___pAudioMute' onclick="rc.peerAction('me',this.id,'mute')">${_PEER.audioOn} Mute participant</button></li>`;
+                li += `<li><button class="ml5" id='${peer_id}___pVideoHide' onclick="rc.peerAction('me',this.id,'hide')">${_PEER.videoOn} Hide video</button></li>`;
+                li += `<li><button class="ml5" id='${peer_id}___pScreenStop' onclick="rc.peerAction('me',this.id,'stop')">${_PEER.screenOn} Stop screen</button></li>`;
 
                 if (BUTTONS.participantsList.sendFileButton) {
                     li += `<li><button class="btn-sm ml5" id='${peer_id}___shareFile' onclick="rc.selectFileToShare('${peer_id}', false)">${peer_sendFile} Share file</button></li>`;
@@ -5070,11 +5297,11 @@ function getParticipantsList(peers) {
                 if (BUTTONS.participantsList.geoLocationButton) {
                     li += `<li><button class="btn-sm ml5" id='${peer_id}___geoLocation' onclick="rc.askPeerGeoLocation(this.id)">${peer_geoLocation} Get geolocation</button></li>`;
                 }
-                if (BUTTONS.participantsList.banButton) {
-                    li += `<li><button class="btn-sm ml5" id='${peer_id}___pBan' onclick="rc.peerAction('me',this.id,'ban')">${peer_ban} Ban participant</button></li>`;
+                if (BUTTONS.participantsList.ejectButton && !peer_info.community_owner) {
+                    li += `<li><button class="btn-sm ml5" id='${peer_id}___pEject' onclick="rc.peerAction('me',this.id,'eject')">${peer_eject} Kick participant</button></li>`;
                 }
-                if (BUTTONS.participantsList.ejectButton) {
-                    li += `<li><button class="btn-sm ml5" id='${peer_id}___pEject' onclick="rc.peerAction('me',this.id,'eject')">${peer_eject} Eject participant</button></li>`;
+                if (BUTTONS.participantsList.banButton && !peer_info.community_owner) {
+                    li += `<li><button class="btn-sm ml5" id='${peer_id}___pBan' onclick="rc.peerAction('me',this.id,'ban')">${peer_ban} Ban participant</button></li>`;
                 }
 
                 li += `</ul>
@@ -5083,13 +5310,11 @@ function getParticipantsList(peers) {
                     <br/>
 
                     <div class="about-buttons mt5"> 
-                        <button class="ml5" id='${peer_id}___pAudio' onclick="rc.peerAction('me',this.id,'mute')">${peer_audio}</button>
-                        <button class="ml5" id='${peer_id}___pVideo' onclick="rc.peerAction('me',this.id,'hide')">${peer_video}</button>
-                        <button class="ml5" id='${peer_id}___pScreen' onclick="rc.peerAction('me',this.id,'stop')">${peer_screen}</button>
+                        <button class="ml5" id='${peer_id}___pAudio' onclick="rc.peerAction('me',this.id,'mute')" title="Mute">${peer_audio}</button>
+                        <button class="ml5" id='${peer_id}___pVideo' onclick="rc.peerAction('me',this.id,'hide')" title="Hide video">${peer_video}</button>
+                        <button class="ml5" id='${peer_id}___pScreen' onclick="rc.peerAction('me',this.id,'stop')" title="Stop screen">${peer_screen}</button>
+                        ${BUTTONS.participantsList.ejectButton && !peer_info.community_owner ? `<button class="ml5" id='${peer_id}___pEjectQuick' onclick="rc.peerAction('me','${peer_id}___pEject','eject')" title="Kick">${peer_eject}</button>` : ''}
                 `;
-
-                // li += `
-                //         <button class="ml5" >${peer_presenter}</button>`;
 
                 if (peer_info.peer_hand) {
                     li += `
@@ -5113,7 +5338,7 @@ function getParticipantsList(peers) {
 
                 if (peer_npub) {
                     li += `                
-                    <a href="https://njump.me/${peer_npub}" target="_blank">
+                    <a href="https://njump.me/${peer_npub}" target="_blank" rel="noopener noreferrer">
                     <img
                     src="${avatarImg}"
                     alt="avatar" 
@@ -5125,15 +5350,15 @@ function getParticipantsList(peers) {
 
                 li += `
                     <div class="about">
-                        <div class="name">${peer_name_limited}</div>
-                        <div class="status"> <i class="fa fa-circle online"></i> online <i id="${peer_id}-unread-msg" class="fas fa-comments hidden"></i> </div>
+                        <div class="name" title="${peer_name}">${peer_name_limited}</div>
+                        <div class="status">${roleBadgeHtml} <i id="${peer_id}-unread-msg" class="fas fa-comments hidden"></i> </div>
                     </div>
                 `;
 
                 // NO ROOM BROADCASTING
                 if (!isBroadcastingEnabled) {
                     li += `
-                    <div style="class="dropdown">
+                    <div class="dropdown">
                         <button 
                             class="dropdown-toggle" 
                             type="button" 

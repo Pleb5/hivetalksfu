@@ -209,7 +209,17 @@ module.exports = {
     },
     presenters: {
         list: [],
-        join_first: true, // Set to true for traditional behavior, false to prioritize presenters
+        join_first: false, // Community moderators are verified cryptographically via BudabitAuth
+    },
+    budabit: {
+        communityAuth: true,
+        communityAddress:
+            process.env.BUDABIT_COMMUNITY_ADDRESS ||
+            '32222:0a8ecba4868c13e1e84cc5cb58c02c1fd0880d9e5a25a5050ee96ad8a166d7c8:0a8ecba4868c13e1e84cc5cb58c02c1fd0880d9e5a25a5050ee96ad8a166d7c8',
+        communityRelays: (process.env.BUDABIT_COMMUNITY_RELAYS || 'wss://relay.budabit.club')
+            .split(',')
+            .map((r) => r.trim())
+            .filter(Boolean),
     },
     chatGPT: {
         /*
