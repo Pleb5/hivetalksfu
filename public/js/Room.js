@@ -1889,55 +1889,55 @@ async function shareRoomOnNostr(pubkey) {
 // SHARE ROOM
 // ####################################################
 
+const BUDABIT_CALL_NSITE_URL = 'https://09h14xrgpe560i6z2325fqp4f2i337l13kxrvka7he8wsrqkzscall.nsite.run/';
+
+function getCanonicalCallShareUrl() {
+    return BUDABIT_CALL_NSITE_URL;
+}
+
 async function shareRoom(useNavigator = false) {
-    if (peer_info.peer_pubkey) {
-        console.log('share room on nostr', peer_info.peer_pubkey);
-        shareRoomOnNostr(peer_info.peer_pubkey);
-    } else {
-        if (navigator.share && useNavigator) {
-            try {
-                await navigator.share({ url: RoomURL });
-                userLog('info', 'Room Shared successfully', 'top-end');
-            } catch (err) {
-                share();
-            }
-        } else {
-            console.log('share room info on button click');
-            share();
+    const shareUrl = getCanonicalCallShareUrl();
+    if (navigator.share && useNavigator) {
+        try {
+            await navigator.share({ title: 'BudaBit Community Call', url: shareUrl });
+            userLog('info', 'Call link shared', 'top-end');
+            return;
+        } catch (err) {
+            if (err && err.name === 'AbortError') return;
         }
     }
-    function share() {
-        sound('open');
-
-        Swal.fire({
-            background: swalBackground,
-            position: 'center',
-            title: 'Share the room',
-            html: `
+    sound('open');
+    Swal.fire({
+        background: swalBackground,
+        position: 'center',
+        title: 'Share community call',
+        html: `
             <div id="qrRoomContainer">
                 <canvas id="qrRoom"></canvas>
             </div>
-            <br/>            
-            <p style="background:transparent; color:rgb(8, 189, 89);">Join from your mobile device</p>
-            <p style="background:transparent; color:white; font-family: Arial, Helvetica, sans-serif;">No need for apps, simply capture the QR code with your mobile camera Or Invite someone else to join by sending them the following URL</p>
-            <p style="background:transparent; color:rgb(8, 189, 89);">${RoomURL}</p>`,
-            showDenyButton: false,
-            showCancelButton: true,
-            cancelButtonColor: 'red',
-            confirmButtonText: `Copy URL`,
-            cancelButtonText: `Close`,
-            showClass: { popup: 'animate__animated animate__fadeInDown' },
-            hideClass: { popup: 'animate__animated animate__fadeOutUp' },
-        }).then((result) => {
-            if (result.isConfirmed) {
-                copyRoomURL();
-            }
-            if (isScreenAllowed) {
-                rc.shareScreen();
-            }
-        });
-        makeRoomQR();
-    }
+            <br/>
+            <p style="background:transparent; color:white; font-family: Arial, Helvetica, sans-serif; font-size: 0.9rem;">
+                Share the canonical BudaBit Call link (works for Nostr sign-in or guest join):
+            </p>
+            <p style="background:transparent; color:rgb(8, 189, 89); word-break: break-all; font-size: 0.85rem;">${shareUrl}</p>`,
+        showDenyButton: true,
+        showCancelButton: true,
+        confirmButtonText: 'Copy invite link',
+        denyButtonText: 'Copy direct room URL',
+        cancelButtonText: 'Close',
+        showClass: { popup: 'animate__animated animate__fadeInDown' },
+        hideClass: { popup: 'animate__animated animate__fadeOutUp' },
+    }).then((result) => {
+        if (result.isConfirmed) {
+            copyToClipboard(shareUrl, false);
+        } else if (result.isDenied) {
+            copyRoomURL();
+        }
+        if (isScreenAllowed) {
+            rc.shareScreen();
+        }
+    });
+    makeRoomQR(shareUrl);
 }
 
 // ####################################################
@@ -1948,10 +1948,10 @@ function isDesktopDevice() {
     return !DetectRTC.isMobileDevice && !isTabletDevice && !isIPadDevice;
 }
 
-function makeRoomQR() {
+function makeRoomQR(targetUrl = getCanonicalCallShareUrl()) {
     let qr = new QRious({
         element: document.getElementById('qrRoom'),
-        value: RoomURL,
+        value: targetUrl,
     });
     qr.set({
         size: 256,
@@ -4272,15 +4272,54 @@ function leaveFeedback() {
     });
 }
 
+function showLeftCallScreen() {
+    if (buttonsHideTimer) {
+        clearTimeout(buttonsHideTimer);
+        buttonsHideTimer = null;
+    }
+    if (control) control.style.display = 'none';
+    if (bottomButtons) bottomButtons.style.display = 'none';
+    const existing = document.getElementById('budabitCallLeftOverlay');
+    if (existing) return;
+    const overlay = document.createElement('div');
+    overlay.id = 'budabitCallLeftOverlay';
+    overlay.style.cssText =
+        'position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;background:#0d1511;color:#f8fafc;padding:24px;font-family:system-ui,-apple-system,sans-serif;';
+    overlay.innerHTML = `
+        <div style="max-width:360px;width:100%;text-align:center;background:#14211b;border:1px solid rgba(255,255,255,0.12);border-radius:16px;padding:24px;box-shadow:0 16px 40px rgba(0,0,0,0.45);">
+            <h2 style="margin:0 0 8px;font-size:1.25rem;font-weight:700;">You left the call</h2>
+            <p style="margin:0 0 20px;font-size:0.9rem;color:#cbd5e1;">Your microphone and camera have been disconnected.</p>
+            <div style="display:flex;flex-direction:column;gap:10px;">
+                <button id="budabitRejoinCallBtn" type="button" style="padding:10px 16px;border-radius:10px;border:none;background:#24683b;color:#fff;font-weight:600;cursor:pointer;">Rejoin call</button>
+                <a href="${getCanonicalCallShareUrl()}" style="padding:10px 16px;border-radius:10px;border:1px solid rgba(255,255,255,0.18);color:#e2e8f0;text-decoration:none;font-size:0.9rem;">Open BudaBit Call page</a>
+            </div>
+        </div>`;
+    document.body.appendChild(overlay);
+    const rejoinBtn = document.getElementById('budabitRejoinCallBtn');
+    if (rejoinBtn) {
+        rejoinBtn.onclick = () => window.location.reload();
+    }
+}
+
 function redirectOnLeave() {
     loggedIn = false;
     console.log('Room event: Client leave room');
-    // document.dispatchEvent(new Event("nlLogout")); // logout from nostr-login
+    if (window.BudabitMobile && typeof window.BudabitMobile.onCallLeft === 'function') {
+        try {
+            window.BudabitMobile.onCallLeft();
+            return;
+        } catch {}
+    }
     if (window.parent !== window) {
         window.parent.postMessage({ type: 'budabit-community-call:left' }, '*');
+        showLeftCallScreen();
         return;
     }
-    redirect && redirect.enabled ? openURL(redirect.url) : openURL('/');
+    if (redirect && redirect.enabled && redirect.url) {
+        openURL(redirect.url);
+        return;
+    }
+    showLeftCallScreen();
 }
 
 function userLog(icon, message, position, timer = 3000) {
